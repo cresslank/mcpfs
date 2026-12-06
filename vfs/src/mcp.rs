@@ -665,10 +665,86 @@ async fn read_skill_tree(
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct ToolFilter<'a> {
+    pub(crate) server: &'a str,
+    pub(crate) allow: &'a [String],
+    pub(crate) deny: &'a [String],
+}
+
+fn tool_name_matches(pattern: &str, name: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(name) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((middle, suffix)) = rest.rsplit_once('*') else {
+        return name.ends_with(rest);
+    };
+    let Some(mut name) = name.strip_suffix(suffix) else {
+        return false;
+    };
+    for part in middle.split('*').filter(|part| !part.is_empty()) {
+        let Some((_, tail)) = name.split_once(part) else {
+            return false;
+        };
+        name = tail;
+    }
+    true
+}
+
+fn match_patterns(patterns: &mut [(&String, bool)], name: &str) -> bool {
+    let mut any = false;
+    for (pattern, matched) in patterns {
+        let matches = tool_name_matches(pattern, name);
+        *matched |= matches;
+        any |= matches;
+    }
+    any
+}
+
+fn add_tools(
+    paths: &mut Paths,
+    tools: Vec<Value>,
+    scripts: &ScriptPaths,
+    filter: ToolFilter<'_>,
+) -> Result<usize> {
+    let mut allow: Vec<_> = filter
+        .allow
+        .iter()
+        .map(|pattern| (pattern, false))
+        .collect();
+    let mut deny: Vec<_> = filter.deny.iter().map(|pattern| (pattern, false)).collect();
+    let mut hidden = 0;
+    for desc in tools {
+        let name = desc["name"].as_str().context("missing tool name")?;
+        let allowed = allow.is_empty() || match_patterns(&mut allow, name);
+        let denied = match_patterns(&mut deny, name);
+        if allowed && !denied {
+            let entry = paths.tool_entry(name, &desc, scripts)?;
+            paths.insert(vec!["tools".into(), component(name)], entry)?;
+        } else {
+            hidden += 1;
+        }
+    }
+    for (flag, patterns) in [("--allow-tool", allow), ("--deny-tool", deny)] {
+        for (pattern, matched) in patterns {
+            ensure!(
+                matched,
+                "{flag} pattern {pattern:?} matched no advertised tools on server {:?}",
+                filter.server
+            );
+        }
+    }
+    Ok(hidden)
+}
+
 /// Snapshot enumerable names and optionally include concrete URIs from resource templates.
 pub(crate) async fn catalog(
     client: &Client,
     extra: &[String],
+    filter: ToolFilter<'_>,
     scripts: &ScriptPaths,
     mut paths: Paths,
 ) -> Result<Tree> {
@@ -700,12 +776,11 @@ pub(crate) async fn catalog(
     let directory_read =
         skill_settings.and_then(|settings| settings.get("directoryRead")?.as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
-    for desc in tools {
-        let name = desc["name"].as_str().context("missing tool name")?;
-        let entry = paths.tool_entry(name, &desc, scripts)?;
-        paths.insert(vec!["tools".into(), component(name)], entry)?;
-    }
-    Tree::build(paths)
+    let server = filter.server;
+    let hidden = add_tools(&mut paths, tools, scripts, filter)?;
+    let tree = Tree::build(paths)?;
+    eprintln!("mcpfs: server {server:?}: hid {hidden} tools");
+    Ok(tree)
 }
 
 async fn request(
@@ -918,6 +993,7 @@ mod tests {
             let tree = catalog(
                 service.peer(),
                 &[],
+                ToolFilter::default(),
                 &ScriptPaths::guest("mcpfs".into()),
                 Paths::default(),
             )
@@ -941,12 +1017,87 @@ mod tests {
         let tree = catalog(
             service.peer(),
             &[],
+            ToolFilter::default(),
             &ScriptPaths::guest("mcpfs".into()),
             Paths::default(),
         )
         .await
         .unwrap();
         assert!(tree.node(ROOT).unwrap().child("skills").is_some());
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn filtered_catalog_only_projects_exposed_tools() {
+        let service = connect("stdio://", &server_command("--tools-only"), None, &[])
+            .await
+            .unwrap();
+        let scripts = ScriptPaths::guest("mcpfs".into());
+        let allow = ["do_*", "look*", "bad/*"].map(str::to_owned);
+        let deny = ["*o**k*", "bad/tool", "rpc_error"].map(str::to_owned);
+        let paths = Paths::for_mount(1, true).unwrap().pop().unwrap();
+        let local = catalog(
+            service.peer(),
+            &[],
+            ToolFilter {
+                server: "fixture",
+                allow: &allow,
+                deny: &deny,
+            },
+            &scripts,
+            paths,
+        )
+        .await
+        .unwrap();
+        let mut tree = Tree::merge(vec![("fixture".into(), local)]).unwrap();
+        tree.add_search(&scripts).unwrap();
+        let root = tree.node(ROOT).unwrap();
+        let server = tree.node(root.child("fixture").unwrap()).unwrap();
+        for parent in [root, server] {
+            let tools = tree.node(parent.child("tools").unwrap()).unwrap();
+            let names: Vec<_> = tools
+                .children
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(names, ["do_stuff"]);
+        }
+        let Kind::Search(index) = &tree.node(root.child("search").unwrap()).unwrap().entry.kind
+        else {
+            panic!("expected the search script");
+        };
+        let index = std::str::from_utf8(index).unwrap();
+        assert!(index.contains("#[\"tools/do_stuff\","));
+        for name in ["lookup", "bad%2Ftool", "rpc_error", "fail"] {
+            assert!(!index.contains(name), "hidden tool {name} was indexed");
+        }
+
+        let typo = ["rpc?error".to_owned()];
+        for (allow, deny, flag) in [
+            (typo.as_slice(), &deny[..], "--allow-tool"),
+            (&allow[..], typo.as_slice(), "--deny-tool"),
+        ] {
+            let error = catalog(
+                service.peer(),
+                &[],
+                ToolFilter {
+                    server: "fixture",
+                    allow,
+                    deny,
+                },
+                &scripts,
+                Paths::default(),
+            )
+            .await
+            .err()
+            .expect("a pattern matching no tools must fail the mount");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{flag} pattern \"rpc?error\" matched no advertised tools on server \"fixture\""
+                )
+            );
+        }
         service.cancel().await.unwrap();
     }
 
@@ -997,6 +1148,7 @@ mod tests {
         let tree = catalog(
             client,
             &[],
+            ToolFilter::default(),
             &ScriptPaths::guest("mcpfs".into()),
             Paths::default(),
         )
@@ -1130,6 +1282,7 @@ mod tests {
                 let tree = catalog(
                     service.peer(),
                     &extra,
+                    ToolFilter::default(),
                     &ScriptPaths::guest("mcpfs".into()),
                     Paths::default(),
                 )
@@ -1278,6 +1431,7 @@ mod tests {
                 let tree = catalog(
                     service.peer(),
                     &[],
+                    ToolFilter::default(),
                     &ScriptPaths::guest("mcpfs".into()),
                     Paths::default(),
                 )

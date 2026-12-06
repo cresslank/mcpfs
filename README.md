@@ -43,7 +43,7 @@ The mount runs in the foreground. In another terminal, read the tool's manual, r
 ```bash
 ls /tmp/openai-docs/tools
 /tmp/openai-docs/tools/list_api_endpoints --help
-/tmp/openai-docs/tools/list_api_endpoints
+/tmp/openai-docs/tools/list_api_endpoints '{}'
 /tmp/openai-docs/tools/search_openai_docs --pretty --query 'Responses API streaming' --limit=1
 fusermount3 -u -- /tmp/openai-docs
 ```
@@ -56,8 +56,11 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
 | Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
 | Tool calls and resource reads that need more than five seconds | `https://host.example/mcp /tmp/mcp --request-timeout 60` |
+| Expose only tools starting with `search_` | `https://host.example/mcp /tmp/mcp --allow-tool 'search_*'` |
 
 For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
+
+Use repeatable `--allow-tool PATTERN` and `--deny-tool PATTERN` options to control which tools a server exposes. Patterns match the original tool names, before filesystem encoding. `*` matches any run of characters, including none; every other character is literal. Quote wildcard patterns to keep the shell from expanding them. With an allow list, only matching tools are exposed. Deny matches always win. Each pattern must match at least one advertised tool or the mount fails. The daemon reports how many tools it hid per server. Hidden tools have no file, merged alias, or search result.
 
 ### Recommendation
 
@@ -72,7 +75,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR`, and `--request-timeout SECONDS` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR`, `--request-timeout SECONDS`, `--allow-tool PATTERN`, and `--deny-tool PATTERN` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
@@ -145,22 +148,22 @@ All servers in a mount share a 64 MiB catalog budget. Discovery estimates the si
 
 ### Tool arguments
 
-Each tool's embedded help is limited to 64 KiB. If detailed help exceeds the limit, `--help` shows a short usage message. Named options have a separate limit. If their table is too large, pass a JSON object as an argument or on stdin.
+Each tool's embedded help is limited to 64 KiB. If detailed help exceeds the limit, `--help` shows a short usage message. Named options have a separate limit. If their table is too large, pass a JSON object as an argument or pass `-` to read it from stdin.
 
 These three commands send the same input to the search tool.
 
 ```bash
 tool=/tmp/openai-docs/tools/search_openai_docs
 "$tool" --query 'Responses API streaming' --limit=1
-printf '%s\n' '{"query":"Responses API streaming","limit":1}' | "$tool"
+printf '%s\n' '{"query":"Responses API streaming","limit":1}' | "$tool" -
 "$tool" '{"query":"Responses API streaming","limit":1}'
 ```
 
 Both `--name VALUE` and `--name=VALUE` work. String fields preserve their text, including leading zeroes. Pass numbers, booleans, nulls, arrays, and objects as JSON values. For example, `--items '[1,2]'` passes an array. Use `--name=--literal` for a value beginning with two dashes. For a field with no declared type, valid JSON becomes a JSON value and other text becomes a string.
 
-For fields whose types depend on a schema pattern, reference, or conditional branch, pass a JSON object if help gives no named option.
+Undeclared named options are rejected unless the schema explicitly sets `additionalProperties` to `true` or a schema. For fields whose types depend on a schema pattern, reference, or conditional branch, pass a JSON object if help gives no named option. JSON input can include undeclared properties.
 
-With no arguments, a tool reads a JSON object from stdin. On a terminal it prompts you to enter JSON and press Ctrl-D. For a plain object schema with no declared parameters, such as `list_api_endpoints`, running the tool on a terminal or with empty stdin sends `{}`. Piped JSON still passes through. An explicit `-` always requires JSON on stdin.
+Pass `{}` for a call without arguments. With no arguments the tool reports a usage error; stdin is only read when you pass `-`. Plain object schemas require every top-level `required` argument in either input mode. Schemas composed with root `allOf`, `anyOf`, `oneOf`, or a reference are left to the server. Local usage and input errors exit 2, print a message to stderr, and send no tool request.
 
 A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. Tool and RPC errors print their JSON diagnostics.
 

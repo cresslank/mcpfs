@@ -17,6 +17,8 @@ pub struct Server {
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
+    allow_tools: Vec<String>,
+    deny_tools: Vec<String>,
     token_env: Option<String>,
     request_timeout: Option<Duration>,
     command: Vec<OsString>,
@@ -30,6 +32,8 @@ impl Server {
             name,
             uri,
             resources: Vec::new(),
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
             token_env: None,
             request_timeout: None,
             command: Vec::new(),
@@ -39,6 +43,16 @@ impl Server {
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--allow-tool" || flag == "--deny-tool" => {
+                    let pattern = value.to_str().context("tool pattern must be UTF-8")?;
+                    let patterns = if flag == "--allow-tool" {
+                        &mut server.allow_tools
+                    } else {
+                        &mut server.deny_tools
+                    };
+                    patterns.push(pattern.into());
                     options = tail;
                 }
                 [flag, value, tail @ ..]
@@ -168,7 +182,17 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, scripts, paths),
+            mcp::catalog(
+                service.peer(),
+                &server.resources,
+                mcp::ToolFilter {
+                    server: label,
+                    allow: &server.allow_tools,
+                    deny: &server.deny_tools,
+                },
+                scripts,
+                paths,
+            ),
         )
         .await?
     };
@@ -341,6 +365,14 @@ mod tests {
             "stdio://",
             "--resource",
             "file://a",
+            "--allow-tool",
+            "do_*",
+            "--allow-tool",
+            "lookup",
+            "--deny-tool",
+            "do_stuff",
+            "--deny-tool",
+            "bad/*",
             "--command",
             "fixture",
             "--flag",
@@ -352,6 +384,8 @@ mod tests {
             "MCP_REMOTE_TOKEN",
             "--resource",
             "file://b",
+            "--deny-tool",
+            "bad/*",
         ]
         .map(OsString::from);
         let (mountpoint, servers) = parse_mount(&args).unwrap();
@@ -362,10 +396,14 @@ mod tests {
         assert_eq!(local.name.as_deref(), Some("local"));
         assert_eq!(local.uri, "stdio://");
         assert_eq!(local.resources, ["file://a"]);
+        assert_eq!(local.allow_tools, ["do_*", "lookup"]);
+        assert_eq!(local.deny_tools, ["do_stuff", "bad/*"]);
         assert_eq!(local.command, ["fixture", "--flag", "literal"]);
         assert_eq!(remote.name.as_deref(), Some("tools"));
         assert_eq!(remote.uri, "https://example.com/mcp");
         assert_eq!(remote.resources, ["file://b"]);
+        assert!(remote.allow_tools.is_empty());
+        assert_eq!(remote.deny_tools, ["bad/*"]);
         assert_eq!(remote.token_env.as_deref(), Some("MCP_REMOTE_TOKEN"));
         assert!(remote.command.is_empty());
     }
@@ -377,6 +415,14 @@ mod tests {
             "/mount",
             "--resource",
             "file://a",
+            "--deny-tool",
+            "bad/*",
+            "--allow-tool",
+            "*",
+            "--deny-tool",
+            "lookup",
+            "--allow-tool",
+            "do_stuff",
             "--",
             "fixture",
         ]
@@ -385,6 +431,8 @@ mod tests {
         assert_eq!(mountpoint, Path::new("/mount"));
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
+        assert_eq!(servers[0].allow_tools, ["*", "do_stuff"]);
+        assert_eq!(servers[0].deny_tools, ["bad/*", "lookup"]);
         assert_eq!(servers[0].command, ["fixture"]);
     }
 

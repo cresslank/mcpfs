@@ -64,6 +64,10 @@ fn arguments(desc: &Value, args: &[&str]) -> Result<Value> {
 }
 
 fn decoded_arguments(output: Output) -> Result<Value> {
+    decode_with_stdin(output, &[][..])
+}
+
+fn decode_with_stdin(output: Output, stdin: impl Read) -> Result<Value> {
     ensure!(
         output.status.success(),
         "{}",
@@ -77,7 +81,11 @@ fn decoded_arguments(output: Output) -> Result<Value> {
         &words[..3],
         ["/a b/c'd", "invoke", "mounted tool"].map(OsString::from)
     );
-    Ok(serde_json::from_slice(&input(&words[3..])?)?)
+    let args = &words[3..];
+    let args = args
+        .strip_prefix(&[OsString::from("--pretty")])
+        .unwrap_or(args);
+    Ok(serde_json::from_slice(&parse_input(args, stdin)?)?)
 }
 
 #[test]
@@ -114,53 +122,39 @@ OUTPUT SCHEMA
 }
 
 #[test]
-fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
-    for (schema, empty, expected) in [
+fn invocation_requires_explicit_input() {
+    let desc = json!({"name":"list", "inputSchema":{"type":"object"}});
+    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    assert!(help.contains("list [--pretty] - < input.json"));
+    assert!(!help.contains("list [--pretty]\n"));
+    for args in [&[][..], &["--pretty"][..]] {
+        let output = shell(&desc, args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("Pass {}")
+        );
+    }
+    assert!(input(&[]).unwrap_err().to_string().contains("pass {}"));
+    for (args, stdin, expected) in [
+        (&["{}"][..], &b"not read"[..], json!({})),
         (
-            json!({"type":"object", "properties":{}, "$schema":"https://json-schema.org/draft/2020-12/schema"}),
-            true,
-            "The schema allows additional properties.",
+            &[r#"{"extra":7}"#][..],
+            &b"not read"[..],
+            json!({"extra":7}),
         ),
         (
-            json!({"type":"object", "required":[], "additionalProperties":false}),
-            true,
-            "The schema forbids additional properties.",
-        ),
-        (
-            json!({"type":"object", "minProperties":1}),
-            false,
-            "minProperties  1",
-        ),
-        (
-            json!({"type":"object", "allOf":[{"required":["name"]}]}),
-            false,
-            "required  \"name\"",
+            &["--pretty", "-"][..],
+            &br#"{"extra":7}"#[..],
+            json!({"extra":7}),
         ),
     ] {
-        let desc = json!({"name":"list", "inputSchema":schema});
-        let output = shell(&desc, &["--pretty", "--help"]);
-        assert!(output.status.success());
-        let manual = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
-            manual.contains("No declared parameters."),
-            empty,
-            "{manual}"
+            decode_with_stdin(shell(&desc, args), stdin).unwrap(),
+            expected
         );
-        assert!(manual.contains(expected), "{manual}");
     }
-}
-
-#[test]
-fn synopsis_shows_named_input_for_an_optional_argument_object() {
-    let mut desc = descriptor();
-    desc["inputSchema"] = json!({"type": "object"});
-    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
-    assert!(help.contains("choose [--pretty]\n"));
-    assert!(help.contains("choose [--pretty] TOOL_OPTIONS"));
-    assert_eq!(
-        arguments(&desc, &["--label=meeting"]).unwrap(),
-        json!({"label": "meeting"})
-    );
 }
 
 #[test]
@@ -196,14 +190,14 @@ fn script_starts_with_readable_metadata_comments() {
 fn literal_metadata_and_missing_output() {
     let desc = json!({
         "name":"a/b", "description":"It's $(printf WRONG) \u{1b}[2J\nexit 7\nDon't expand \\\n$(printf WRONG)",
-        "inputSchema":{"type":"object","properties":{"a'b*":{"type":"string"}}, "additionalProperties":false}
+        "inputSchema":{"type":"object","properties":{"a'b*":{"type":"string"}}, "required":["a'b*"], "additionalProperties":false}
     });
     let output = shell(&desc, &["--help"]);
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("  a%2Fb --help"));
     assert!(text.contains("It's $(printf WRONG) \\u001b[2J"));
-    assert!(text.contains("--a'b* (optional)  string"));
+    assert!(text.contains("--a'b* (required)  string"));
     assert!(text.ends_with("OUTPUT SCHEMA\n  No output schema supplied.\n"));
     assert_eq!(
         arguments(&desc, &["--a'b*=001"]).unwrap(),
@@ -226,7 +220,7 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
             "yes":{"$ref":"#/$defs/toggle"}, "rows":{"type":"array"}, "item":{"type":"object"},
             "enabled":{"type":["boolean","null"]}, "pretty":{"type":"boolean"}, "help":{"type":"boolean"},
             "maybe":{"anyOf":[{"type":"string"},{"type":"null"}]}
-        }
+        }, "additionalProperties":true
     }});
     let value = arguments(
         &desc,
@@ -260,21 +254,6 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
             "empty":"", "dash":"--xyz"
         })
     );
-}
-
-#[test]
-fn an_empty_object_can_satisfy_optional_extra_fields_and_zero_minimum() {
-    for schema in [
-        json!({"type": "object", "additionalProperties": {"type": "string"}}),
-        json!({"type": "object", "minProperties": 0, "maxProperties": 3}),
-    ] {
-        let mut desc = descriptor();
-        desc["inputSchema"] = schema;
-        let output = shell(&desc, &[]);
-        assert!(output.status.success());
-        let words = String::from_utf8(output.stdout).unwrap();
-        assert!(words.ends_with("--stdin-or-empty\0"), "{words:?}");
-    }
 }
 
 #[test]
@@ -364,17 +343,13 @@ fn composed_schemas_share_types_and_required_names_between_help_and_flags() {
         arguments(&desc, &["--query=x", "--code", "123", "--enabled"]).unwrap(),
         json!({"query":"x","code":"123","enabled":true})
     );
+    assert_eq!(arguments(&desc, &["{}"]).unwrap(), json!({}));
     assert!(
         arguments(&desc, &["--maybe", "123"])
             .unwrap_err()
             .to_string()
             .contains("Pass a JSON object")
     );
-}
-
-#[test]
-fn omitted_helper_input_defaults_to_an_empty_object() {
-    assert_eq!(input(&[]).unwrap(), b"{}");
 }
 
 #[test]
@@ -392,7 +367,16 @@ fn malformed_options_cannot_turn_into_another_argument() {
             vec!["--count=1,\"size\":\"large\""],
             "expects a JSON value of type integer",
         ),
-        (vec!["--other=1"], "unknown option --other"),
+        (
+            vec!["--other=1"],
+            "unknown option --other. Declared options: --count, --help, --size.",
+        ),
+        (
+            vec!["--size=large"],
+            "missing required arguments: \"count\"",
+        ),
+        (vec!["{}"], "missing required arguments: \"count\""),
+        (vec!["[]"], "expected a JSON object"),
         (vec!["--pretty=bad"], "--pretty expects true or false"),
         (vec!["--help=false"], "--help takes no value"),
         (vec!["?"], "expected a JSON object"),
@@ -404,6 +388,28 @@ fn malformed_options_cannot_turn_into_another_argument() {
         let error = arguments(&desc, &args).unwrap_err();
         assert!(error.to_string().contains(message), "{args:?}: {error}");
     }
+    let error = decode_with_stdin(shell(&desc, &["-"]), &b"{}"[..]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing required arguments: \"count\"")
+    );
+    let mut desc = desc;
+    desc["inputSchema"]
+        .as_object_mut()
+        .unwrap()
+        .remove("additionalProperties");
+    let output = shell(&desc, &["--bogus", "1"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unknown option --bogus. Declared options: --count, --help, --size.")
+    );
+    assert_eq!(
+        arguments(&desc, &[r#"{"count":1,"bogus":1}"#]).unwrap(),
+        json!({"count":1,"bogus":1})
+    );
 }
 
 #[test]

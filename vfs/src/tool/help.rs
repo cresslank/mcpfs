@@ -182,19 +182,21 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
         fields.insert(name, hint);
     }
     let extra = &schema["additionalProperties"];
-    let fallback = if composed {
-        "json-only".into()
-    } else if extra == false {
-        "forbidden".into()
+    let fallback = if extra == true || extra.is_object() {
+        if composed {
+            "json-only".into()
+        } else {
+            option_type(&[extra], schema, false, &mut work)
+        }
     } else {
-        option_type(&[extra], schema, false, &mut work)
+        "forbidden".into()
     };
     work.0.map(|_| Options { fields, fallback })
 }
 
 // Fixed help is also used when the option table is omitted, so detailed help
 // cannot advertise named options the script will reject.
-const SHORT_HEADER: &[u8] = b"# USAGE\n#   Pass a JSON object as an argument or pipe it on stdin.\n#   Use --pretty to indent JSON output.\n#\n# Detailed help omitted because the tool metadata exceeds the display or option limit.\n";
+const SHORT_HEADER: &[u8] = b"# USAGE\n#   Pass a JSON object as an argument, or pass - to read it from stdin.\n#   Pass {} for a call without arguments. Use --pretty to indent JSON output.\n#   Required top-level arguments are checked for plain object schemas.\n#\n# Detailed help omitted because the tool metadata exceeds the display or option limit.\n";
 
 // Charge each node, key and string before sorting properties or formatting JSON.
 fn fits_help_budget(value: &Value, remaining: &mut usize, depth: usize) -> bool {
@@ -248,7 +250,7 @@ impl Write for HelpPage<'_> {
     }
 }
 
-fn visible(text: &str) -> String {
+pub(super) fn visible(text: &str) -> String {
     let mut result = String::new();
     for c in text.chars() {
         if c.is_control() {
@@ -271,27 +273,6 @@ fn sorted_fields(v: &Value) -> Vec<(&String, &Value)> {
     let mut fields: Vec<_> = v.as_object().into_iter().flatten().collect();
     fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
     fields
-}
-
-// Only infer a bare call for a plain argument object. A schema with no properties
-// can still require input through required, minProperties, a reference or a composition.
-pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
-    input["type"] == "object"
-        && input.as_object().is_some_and(|schema| {
-            schema.iter().all(|(key, value)| match key.as_str() {
-                "type" | "$schema" | "$id" | "$comment" | "$defs" | "definitions" | "title"
-                | "description" | "default" | "examples" | "deprecated" | "readOnly"
-                | "writeOnly" => true,
-                "properties" | "patternProperties" => {
-                    value.as_object().is_some_and(|p| p.is_empty())
-                }
-                "required" => value.as_array().is_some_and(Vec::is_empty),
-                "additionalProperties" => value.is_boolean() || value.is_object(),
-                "minProperties" => value.as_u64() == Some(0),
-                "maxProperties" => value.as_u64().is_some(),
-                _ => false,
-            })
-        })
 }
 
 // Render annotations, constraints and schema keywords not given a special layout below.
@@ -412,7 +393,6 @@ pub(super) fn write_header(
     bytes: &mut Vec<u8>,
     name: &str,
     desc: &Value,
-    default_empty: bool,
     options: Option<&Options<'_>>,
     limit: usize,
 ) {
@@ -432,17 +412,7 @@ pub(super) fn write_header(
             limit,
             line_start: true,
         };
-        if render(
-            &mut page,
-            name,
-            description,
-            desc,
-            default_empty,
-            &options.fields,
-            &options.fallback,
-        )
-        .is_ok()
-        {
+        if render(&mut page, name, description, desc, options).is_ok() {
             return;
         }
         bytes.truncate(start);
@@ -456,14 +426,13 @@ fn render(
     name: &str,
     description: &str,
     desc: &Value,
-    default_empty: bool,
-    fields: &BTreeMap<&str, String>,
-    fallback: &str,
+    options: &Options<'_>,
 ) -> fmt::Result {
     let mut work = Work(Some(out.limit));
     let command = component(name);
     let input = &desc["inputSchema"];
-    let has_named_options = !matches!(fallback, "json-only" | "forbidden")
+    let Options { fields, fallback } = options;
+    let has_named_options = !matches!(fallback.as_str(), "json-only" | "forbidden")
         || fields
             .iter()
             .any(|(name, hint)| super::is_option_name(name) && hint != "json-only");
@@ -472,33 +441,26 @@ fn render(
     out.write_str("\nDESCRIPTION\n")?;
     line(out, 2, description)?;
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
-    if default_empty {
-        writeln!(out, "  {command} [--pretty]")?;
-    }
     if has_named_options {
         writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
     }
     write!(
         out,
-        "  {command} [--pretty] < input.json\n  {command} [--pretty] 'JSON_OBJECT'\n"
+        "  {command} [--pretty] - < input.json\n  {command} [--pretty] 'JSON_OBJECT'\n\n  Pass {{}} for a call without arguments.\n"
     )?;
-    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n\nINPUT SCHEMA\n")?;
+    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n")?;
+    if has_named_options {
+        out.write_str("\nUndeclared options require explicit additionalProperties in the schema.\nPositional and stdin JSON are not restricted to declared names.\n")?;
+    }
+    out.write_str(
+        "\nRequired top-level arguments are checked for plain object schemas.\n\nINPUT SCHEMA\n",
+    )?;
     if fallback == "json-only" || fields.values().any(|hint| hint == "json-only") {
         line(
             out,
             2,
             "Use a JSON object for inputs without a named option.",
         )?;
-    }
-    if default_empty {
-        line(
-            out,
-            2,
-            "No declared parameters. A call with no input sends {}.",
-        )?;
-        if input.get("additionalProperties").is_none() {
-            line(out, 2, "The schema allows additional properties.")?;
-        }
     }
     schema(out, 2, "", input, input, true, &mut work)?;
     out.write_str("\nOUTPUT SCHEMA\n")?;

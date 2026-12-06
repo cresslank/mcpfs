@@ -1,10 +1,11 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow};
+use mcpfs_ioctl::ToolInputError;
 
 const USAGE: &str = "\
-mcpfs invoke TOOL_PATH [--pretty] [JSON_OBJECT | -]
+mcpfs invoke TOOL_PATH [--pretty] (JSON_OBJECT | -)
 mcpfs search SEARCH_SCRIPT [--tools] [--resources] [--skills] QUERY";
 
 /// Run the helper commands used by generated tool and search scripts.
@@ -16,6 +17,11 @@ pub fn run_helper(args: &[OsString]) -> Result<bool> {
             println!("{USAGE}");
             Ok(true)
         }
-        _ => bail!("{USAGE}"),
+        _ => Err(anyhow!("{USAGE}").context(ToolInputError)),
     }
+}
+
+/// Report whether the helper rejected local input before attempting any call.
+pub fn is_usage_error(error: &anyhow::Error) -> bool {
+    error.is::<ToolInputError>()
 }

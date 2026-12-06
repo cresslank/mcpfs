@@ -116,15 +116,68 @@ fn option_table(fields: &BTreeMap<&str, String>, fallback: &str, limit: usize) -
         table.extend_from_slice(b" ;;\n");
     }
     let remaining = limit - table.len();
-    if b"*) value_type=".len() + quoted_len(fallback.as_bytes(), remaining)? + b" ;;\n".len()
+    let declared = if fallback == "forbidden" {
+        fields
+            .keys()
+            .filter(|name| is_option_name(name))
+            .map(|name| format!("--{}", help::visible(name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        String::new()
+    };
+    let diagnostic = b" declared_options=";
+    let fallback_size =
+        b"*) value_type=".len() + quoted_len(fallback.as_bytes(), remaining)? + b" ;;\n".len();
+    if fallback_size
+        + if declared.is_empty() {
+            0
+        } else {
+            diagnostic.len() + quoted_len(declared.as_bytes(), remaining)?
+        }
         > remaining
     {
         return None;
     }
     table.extend_from_slice(b"*) value_type=");
     shell_word(&mut table, fallback.as_bytes());
+    if !declared.is_empty() {
+        table.extend_from_slice(diagnostic);
+        shell_word(&mut table, declared.as_bytes());
+    }
     table.extend_from_slice(b" ;;\n");
     Some(table)
+}
+
+fn required_names(input: &Value) -> Option<Vec<u8>> {
+    if input["type"] != "object"
+        || [
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "$ref",
+            "$dynamicRef",
+            "$recursiveRef",
+        ]
+        .iter()
+        .any(|key| input.get(key).is_some())
+    {
+        return Some(Vec::new());
+    }
+    let Some(required) = input.get("required") else {
+        return Some(Vec::new());
+    };
+    let names = required.as_array()?;
+    if names.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut remaining = OPTION_LIMIT;
+    for name in names {
+        remaining = remaining.checked_sub(name.as_str()?.len() + 3)?;
+    }
+    let json = serde_json::to_vec(required).ok()?;
+    quoted_len(&json, OPTION_LIMIT)?;
+    Some(json)
 }
 
 pub(crate) fn script(paths: &ScriptPaths, name: &str, desc: &Value) -> Vec<u8> {
@@ -139,7 +192,6 @@ fn script_with_limits(
     option_limit: usize,
 ) -> Vec<u8> {
     let input = &desc["inputSchema"];
-    let default_empty = help::defaults_to_empty_object(input);
     let options = help::option_types(input, option_limit);
     let table = options
         .as_ref()
@@ -149,17 +201,14 @@ fn script_with_limits(
         &mut out,
         name,
         desc,
-        default_empty,
         options.as_ref().filter(|_| table.is_some()),
         help_limit,
     );
     out.extend_from_slice(b"\n# --- Executable logic ---\ndriver=");
     shell_word(&mut out, paths.helper.as_os_str().as_encoded_bytes());
-    out.extend_from_slice(if default_empty {
-        b"\ndefault_stdin=--stdin-or-empty"
-    } else {
-        b"\ndefault_stdin=-"
-    });
+    out.extend_from_slice(b"\nrequired_names=");
+    let required = required_names(input);
+    shell_word(&mut out, required.as_deref().unwrap_or(b"!"));
     out.extend_from_slice(b"\nset_value_type() {\n  case \"$1\" in\n");
     out.extend_from_slice(
         table
@@ -177,7 +226,6 @@ fn is_option_name(name: &str) -> bool {
 
 // Decode each value separately so even quotes, newlines and commas are always data.
 fn option_value(name: &str, hint: &str, text: &str) -> Result<Value> {
-    ensure!(hint != "forbidden", "unknown option --{name}");
     if hint == "string" {
         return Ok(Value::String(text.into()));
     }
@@ -202,7 +250,7 @@ fn option_value(name: &str, hint: &str, text: &str) -> Result<Value> {
     )
 }
 
-fn named_input(fields: &[OsString]) -> Result<Vec<u8>> {
+fn named_input(fields: &[OsString]) -> Result<Map<String, Value>> {
     let (fields, remainder) = fields.as_chunks::<3>();
     ensure!(
         remainder.is_empty() && !fields.is_empty(),
@@ -216,26 +264,52 @@ fn named_input(fields: &[OsString]) -> Result<Vec<u8>> {
         ensure!(!object.contains_key(name), "duplicate option --{name}");
         object.insert(name.into(), option_value(name, hint, value)?);
     }
-    Ok(serde_json::to_vec(&object)?)
+    Ok(object)
 }
 
 pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
-    if args.is_empty() {
-        return Ok(b"{}".to_vec());
-    }
+    parse_input(args, io::stdin().lock())
+}
+
+fn parse_input(args: &[OsString], stdin: impl Read) -> Result<Vec<u8>> {
+    let (required, args) = match args {
+        [flag, names, args @ ..] if flag == "--required" => (
+            serde_json::from_slice::<Vec<String>>(names.as_encoded_bytes())
+                .context("invalid required argument names")?,
+            args,
+        ),
+        _ => (Vec::new(), args),
+    };
+    let check_required = |object: &Map<String, Value>| {
+        let missing: Vec<_> = required
+            .iter()
+            .filter(|name| !object.contains_key(*name))
+            .map(|name| format!("{name:?}"))
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "missing required arguments: {}",
+            missing.join(", ")
+        );
+        Ok(())
+    };
+    ensure!(
+        !args.is_empty(),
+        "pass {{}} for a call without arguments, --name VALUE options, a JSON object, or - to read JSON from stdin"
+    );
     if let [mode, fields @ ..] = args
         && mode == "--fields"
     {
-        let bytes = named_input(fields)?;
+        let object = named_input(fields)?;
+        check_required(&object)?;
+        let bytes = serde_json::to_vec(&object)?;
         ensure!(bytes.len() <= MAX_TOOL_INPUT, "tool arguments exceed 8 MiB");
         return Ok(bytes);
     }
-    let default_empty = matches!(args, [arg] if arg == "--stdin-or-empty");
-    let stdin = default_empty || matches!(args, [arg] if arg == "-");
-    let bytes = if stdin {
+    let read_stdin = matches!(args, [arg] if arg == "-");
+    let bytes = if read_stdin {
         let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
+        stdin
             .take(MAX_TOOL_INPUT as u64 + 1)
             .read_to_end(&mut bytes)?;
         bytes
@@ -246,17 +320,15 @@ pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
         arg.as_encoded_bytes().to_vec()
     };
     ensure!(bytes.len() <= MAX_TOOL_INPUT, "tool arguments exceed 8 MiB");
-    if default_empty && bytes.is_empty() {
-        return Ok(b"{}".to_vec());
-    }
-    if stdin && bytes.iter().all(u8::is_ascii_whitespace) {
+    if read_stdin && bytes.iter().all(u8::is_ascii_whitespace) {
         bail!("expected a JSON object on stdin; use {{}} for a call with no arguments");
     }
-    serde_json::from_slice::<Map<String, Value>>(&bytes).context(if stdin {
+    let object = serde_json::from_slice::<Map<String, Value>>(&bytes).context(if read_stdin {
         "expected a JSON object on stdin"
     } else {
         "expected a JSON object"
     })?;
+    check_required(&object)?;
     Ok(bytes)
 }
 
