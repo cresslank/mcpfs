@@ -123,6 +123,15 @@ pub(crate) fn script(paths: &ScriptPaths, tree: &Tree, budget: &CatalogBudget) -
     })
 }
 
+// A consumer such as head may stop reading before search has printed every match.
+fn stdout_open(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
     let mut scopes = [false; NAMESPACES.len()];
     let mut query = None;
@@ -173,13 +182,14 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
                 .zip(scopes)
                 .any(|(name, enabled)| *name == namespace && enabled)
                 && searchable.contains(&query)
+                && !stdout_open(writeln!(out, "{path}"))?
             {
-                writeln!(out, "{path}")?;
+                return Ok(true);
             }
         }
         line.clear();
     }
-    out.flush()?;
+    stdout_open(out.flush())?;
     Ok(true)
 }
 
