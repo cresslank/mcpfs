@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Instant, timeout};
 
-use crate::policy::HelperEnv;
+use crate::policy::{HelperChild, HelperEnv};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const BARE_LIFETIME: Duration = Duration::from_secs(60);
@@ -31,10 +31,19 @@ struct Cached {
     refresh: Instant,
 }
 
+#[derive(Default)]
+struct Tokens {
+    cached: Option<Cached>,
+    // A resumed request can still carry an error from the previous token.
+    // Normal token lifetimes outlast request deadlines; do not retain tokens
+    // rotated out more than one generation ago for redaction.
+    recent: [Option<Arc<str>>; 2],
+}
+
 pub(crate) struct TokenCommand {
     path: PathBuf,
     env: HelperEnv,
-    cached: Mutex<Option<Cached>>,
+    tokens: Mutex<Tokens>,
     refreshing: AsyncMutex<()>,
 }
 
@@ -49,26 +58,32 @@ impl TokenCommand {
         Self {
             path,
             env,
-            cached: Mutex::default(),
+            tokens: Mutex::default(),
             refreshing: AsyncMutex::default(),
         }
     }
 
     pub(crate) fn cached(&self) -> Option<Arc<str>> {
-        let cached = self.cached.lock().unwrap();
-        let entry = cached
+        let tokens = self.tokens.lock().unwrap();
+        let entry = tokens
+            .cached
             .as_ref()
             .filter(|entry| Instant::now() < entry.expires)?;
         Some(entry.token.clone())
     }
 
+    pub(crate) fn recent(&self) -> [Option<Arc<str>>; 2] {
+        self.tokens.lock().unwrap().recent.clone()
+    }
+
     pub(crate) fn invalidate(&self, rejected: &str) {
-        let mut cached = self.cached.lock().unwrap();
-        if cached
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens
+            .cached
             .as_ref()
             .is_some_and(|entry| entry.token.as_ref() == rejected)
         {
-            *cached = None;
+            tokens.cached = None;
         }
     }
 
@@ -83,35 +98,38 @@ impl TokenCommand {
     async fn refresh(&self) -> Result<Arc<str>> {
         let _refreshing = self.refreshing.lock().await;
         {
-            let mut cached = self.cached.lock().unwrap();
-            if let Some(entry) = cached
+            let mut tokens = self.tokens.lock().unwrap();
+            if let Some(entry) = tokens
+                .cached
                 .as_ref()
                 .filter(|entry| Instant::now() < entry.refresh)
             {
                 return Ok(entry.token.clone());
             }
-            *cached = None;
+            tokens.cached = None;
         }
-        let mut child = self
-            .env
-            .command(&self.path)
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut child = HelperChild::spawn(self.env.command(&self.path).stdout(Stdio::piped()))?;
+        let mut stdout = child.take_stdout().take(MAX_OUTPUT + 1);
         let mut output = Vec::new();
-        child
-            .stdout
-            .take()
-            .expect("piped stdout")
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut output)
-            .await?;
-        ensure!(output.len() as u64 <= MAX_OUTPUT);
-        ensure!(child.wait().await?.success());
+        let read = async {
+            stdout.read_to_end(&mut output).await?;
+            ensure!(output.len() as u64 <= MAX_OUTPUT);
+            Ok(())
+        };
+        let wait = async {
+            ensure!(child.wait().await?.success());
+            Ok(())
+        };
+        tokio::try_join!(wait, read)?;
         let (token, lifetime) = parse(&output).ok_or_else(|| anyhow!(UNAVAILABLE))?;
         let now = Instant::now();
         let expires = now + lifetime;
         let margin = (lifetime / 10).min(Duration::from_secs(10));
-        *self.cached.lock().unwrap() = Some(Cached {
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens.recent[0].as_deref() != Some(token.as_ref()) {
+            tokens.recent[1] = tokens.recent[0].replace(token.clone());
+        }
+        tokens.cached = Some(Cached {
             token: token.clone(),
             expires,
             refresh: expires - margin,

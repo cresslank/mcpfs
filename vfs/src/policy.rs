@@ -1,8 +1,8 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +10,9 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::io::AsyncWriteExt;
+use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe::Sender;
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdout, Command};
 
 use crate::tool::executable_file;
 
@@ -47,9 +48,92 @@ impl HelperEnv {
             .envs(self.0.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
         command
+    }
+}
+
+pub(crate) struct HelperChild {
+    child: Option<Child>,
+    group: Option<libc::pid_t>,
+}
+
+impl HelperChild {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        let child = command.process_group(0).kill_on_drop(true).spawn()?;
+        let group = child.id().expect("child has not been reaped") as libc::pid_t;
+        Ok(Self {
+            child: Some(child),
+            group: Some(group),
+        })
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> ChildStdout {
+        self.child
+            .as_mut()
+            .expect("child has not been reaped")
+            .stdout
+            .take()
+            .expect("piped stdout")
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        if let Some(group) = self.group {
+            // Observe exit without reaping the leader. Keep its PID reserved
+            // until after signaling the group, even if the group is empty.
+            // SAFETY: pidfd_open takes a PID and zero flags.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, group, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: pidfd_open returned a new owned descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+            // SAFETY: OwnedFd holds the same live descriptor until deregistration.
+            let pidfd =
+                unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }?;
+            let _exited = pidfd.readable().await?;
+            self.kill_group()?;
+        }
+        let status = self
+            .child
+            .as_mut()
+            .expect("child has not been reaped")
+            .wait()
+            .await?;
+        self.child = None;
+        Ok(status)
+    }
+
+    fn kill_group(&mut self) -> io::Result<()> {
+        let Some(group) = self.group else {
+            return Ok(());
+        };
+        // SAFETY: the leader's positive PID is still reserved; a negative PID
+        // addresses that process group rather than the daemon's own group.
+        let result = errno(unsafe { libc::kill(-group, libc::SIGKILL) });
+        if result
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() != Some(libc::ESRCH))
+        {
+            return result;
+        }
+        self.group = None;
+        Ok(())
+    }
+}
+
+impl Drop for HelperChild {
+    fn drop(&mut self) {
+        let killed = self.kill_group();
+        if let Some(mut child) = self.child.take() {
+            if killed.is_err() {
+                let _ = child.start_kill();
+            }
+            // Cancellation must not leave a zombie while the mount keeps running.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
     }
 }
 
@@ -86,11 +170,8 @@ impl Policy {
         // Retain the read end to check for unread bytes after the child exits.
         let (reader, writer) = io::pipe()?;
         let mut writer = Sender::from_owned_fd(writer.into())?;
-        let mut child = self
-            .env
-            .command(&self.path)
-            .stdin(reader.try_clone()?)
-            .spawn()?;
+        let mut child =
+            HelperChild::spawn(self.env.command(&self.path).stdin(reader.try_clone()?))?;
         let write = async {
             writer.write_all(input).await?;
             let fd = writer.into_nonblocking_fd()?.into_raw_fd();
@@ -103,7 +184,10 @@ impl Policy {
                 result?;
                 child.wait().await?
             }
-            _ = child.wait() => return Ok(false),
+            status = child.wait() => {
+                status?;
+                return Ok(false);
+            }
         };
         if !status.success() {
             return Ok(false);

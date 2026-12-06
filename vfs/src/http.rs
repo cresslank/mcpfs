@@ -6,7 +6,9 @@ use std::sync::Arc;
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::{RequestBuilder, Response, StatusCode};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorData, ServerJsonRpcMessage,
+};
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
@@ -15,6 +17,7 @@ use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
     StreamableHttpPostResponse,
 };
+use serde_json::Value;
 use sse_stream::SseStream;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
@@ -59,40 +62,33 @@ impl BoundedHttpClient {
         mut request: RequestBuilder,
         sdk_token: Option<String>,
         cached_only: bool,
-    ) -> Result<Response, HttpError> {
-        let dynamic = match &self.bearer_token {
-            Some(BearerToken::Command(command)) => {
-                let token = if cached_only {
-                    command
-                        .cached()
-                        .ok_or_else(|| HttpError::UnexpectedServerResponse(UNAVAILABLE.into()))?
-                } else {
-                    command
-                        .prepare()
-                        .await
-                        .map_err(|_| HttpError::UnexpectedServerResponse(UNAVAILABLE.into()))?
-                };
-                request = request.bearer_auth(token.as_ref());
-                Some((command, token))
+    ) -> Result<(Response, Option<Arc<str>>), HttpError> {
+        let token = match &self.bearer_token {
+            Some(BearerToken::Command(command)) if cached_only => {
+                Some(command.cached().ok_or_else(|| {
+                    HttpError::AuthRequired(AuthRequiredError::new(UNAVAILABLE.into()))
+                })?)
             }
-            Some(BearerToken::Static(token)) => {
-                request = request.bearer_auth(token.as_ref());
-                None
-            }
-            None => {
-                if let Some(token) = sdk_token {
-                    request = request.bearer_auth(token);
-                }
-                None
-            }
+            Some(BearerToken::Command(command)) => Some(
+                command
+                    .prepare()
+                    .await
+                    .map_err(|_| HttpError::UnexpectedServerResponse(UNAVAILABLE.into()))?,
+            ),
+            Some(BearerToken::Static(token)) => Some(token.clone()),
+            None => sdk_token.map(Arc::from),
         };
+        if let Some(token) = &token {
+            request = request.bearer_auth(token.as_ref());
+        }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if response.status() == StatusCode::UNAUTHORIZED
-            && let Some((command, rejected)) = dynamic
+            && let (Some(BearerToken::Command(command)), Some(rejected)) =
+                (&self.bearer_token, &token)
         {
-            command.invalidate(&rejected);
+            command.invalidate(rejected);
         }
-        Ok(response)
+        Ok((response, token))
     }
 
     fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
@@ -103,18 +99,33 @@ impl BoundedHttpClient {
         }
     }
 
-    fn preserve_catalog(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+    fn preserve_stream(
+        &self,
+        stream: BoxedSseResponse,
+        token: Option<Arc<str>>,
+    ) -> BoxedSseResponse {
         let catalog = self.catalog.clone();
+        let bearer_token = self.bearer_token.clone();
         stream
             .map(move |event| {
                 event.map(|mut event| {
                     if matches!(event.event.as_deref(), None | Some("") | Some("message"))
-                        && catalog.pending()
+                        && (token.is_some() || catalog.pending())
                         && let Some(data) = &mut event.data
                         && let Ok(mut message) = serde_json::from_str::<RawMessage>(data)
-                        && catalog.preserve(&mut message)
                     {
-                        *data = serde_json::to_string(&message).expect("serializing a JSON result");
+                        let pending = catalog.pending() && catalog.preserve(&mut message);
+                        let redacted = if let RawMessage::Error(error) = &mut message
+                            && let Some(token) = &token
+                        {
+                            redact_peer_error(&mut error.error, bearer_token.as_ref(), token)
+                        } else {
+                            false
+                        };
+                        if pending || redacted {
+                            *data =
+                                serde_json::to_string(&message).expect("serializing a JSON result");
+                        }
                     }
                     event
                 })
@@ -161,11 +172,13 @@ impl StreamableHttpClient for BoundedHttpClient {
         if let Some(id) = &session_id {
             request = request.header(HEADER_SESSION_ID, id.as_ref());
         }
+        // The SDK only resumes request-scoped streams after an event ID.
+        let resuming = last_event_id.is_some();
         if let Some(id) = last_event_id {
             request = request.header(HEADER_LAST_EVENT_ID, id);
         }
-        let response = self
-            .send(with_headers(request, headers)?, auth_token, false)
+        let (response, token) = self
+            .send(with_headers(request, headers)?, auth_token, resuming)
             .await?;
         let status = response.status();
         match status {
@@ -191,7 +204,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         if !has_type(&response, EVENT_STREAM_MIME_TYPE) && !has_type(&response, JSON_MIME_TYPE) {
             return Err(response_error(status, "unexpected content type"));
         }
-        Ok(self.preserve_catalog(bounded_sse(response, max_event_size)))
+        Ok(self.preserve_stream(bounded_sse(response, max_event_size), token))
     }
 
     async fn delete_session(
@@ -206,7 +219,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             .delete(uri.as_ref())
             .header(HEADER_SESSION_ID, session_id.as_ref());
         // Do not start a credential helper while the mount is shutting down.
-        let response = self
+        let (response, _) = self
             .send(with_headers(request, headers)?, auth_token, true)
             .await?;
         let status = response.status();
@@ -250,14 +263,20 @@ impl StreamableHttpClient for BoundedHttpClient {
         }
         // Only the caller can prepare credentials for these requests, before the
         // tool/read deadline starts. Never run a helper after either was queued.
-        let preflighted = matches!(
-            &message,
-            ClientJsonRpcMessage::Request(request)
-                if matches!(request.request, ClientRequest::CallToolRequest(_) | ClientRequest::ReadResourceRequest(_))
-        );
+        let cached_only = match &message {
+            ClientJsonRpcMessage::Request(request) => matches!(
+                request.request,
+                ClientRequest::CallToolRequest(_) | ClientRequest::ReadResourceRequest(_)
+            ),
+            ClientJsonRpcMessage::Notification(notification) => matches!(
+                notification.notification,
+                ClientNotification::CancelledNotification(_)
+            ),
+            _ => false,
+        };
         self.catalog.sent(&message);
-        let response = self
-            .send(request.json(&message), auth_token, preflighted)
+        let (response, token) = self
+            .send(request.json(&message), auth_token, cached_only)
             .await?;
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -332,18 +351,116 @@ impl StreamableHttpClient for BoundedHttpClient {
         if is_json {
             let body = response_body(response, status).await?;
             return match self.decode(&body) {
-                Ok(message) => Ok(PostResponse::Json(message, response_session)),
+                Ok(mut message) => {
+                    if let ServerJsonRpcMessage::Error(error) = &mut message
+                        && let Some(token) = &token
+                    {
+                        redact_peer_error(&mut error.error, self.bearer_token.as_ref(), token);
+                    }
+                    Ok(PostResponse::Json(message, response_session))
+                }
                 Err(_) if !expects_reply => Ok(PostResponse::Accepted),
                 Err(_) => Err(response_error(status, "invalid JSON-RPC response")),
             };
         }
         if has_type(&response, EVENT_STREAM_MIME_TYPE) {
             return Ok(PostResponse::Sse(
-                self.preserve_catalog(bounded_sse(response, max_event_size)),
+                self.preserve_stream(bounded_sse(response, max_event_size), token),
                 response_session,
             ));
         }
         Err(response_error(status, "unexpected content type"))
+    }
+}
+
+// Tokens contain ASCII graphic bytes only, so the marker cannot contain a token.
+const REDACTED: &str = "█";
+
+fn redact_peer_error(error: &mut ErrorData, auth: Option<&BearerToken>, carrier: &str) -> bool {
+    let recent = match auth {
+        Some(BearerToken::Command(command)) => command.recent(),
+        _ => [None, None],
+    };
+    let mut tokens = [
+        recent[0].as_deref().unwrap_or(carrier),
+        recent[1].as_deref().unwrap_or(""),
+    ];
+    // Replace the longer first when one token contains the other.
+    if tokens[1].len() > tokens[0].len() {
+        tokens.swap(0, 1);
+    }
+    let message = redact_text(&error.message, &tokens);
+    let mut changed = message.is_some();
+    if let Some(message) = message {
+        error.message = message.into();
+    }
+    if let Some(data) = &mut error.data {
+        changed |= redact_value(data, &tokens);
+    }
+    changed
+}
+
+fn redact_text(text: &str, tokens: &[&str; 2]) -> Option<String> {
+    let mut replacement: Option<String> = None;
+    for token in tokens.iter().copied().filter(|token| !token.is_empty()) {
+        let text = replacement.as_deref().unwrap_or(text);
+        if text.contains(token) {
+            replacement = Some(text.replace(token, REDACTED));
+        }
+    }
+    replacement
+}
+
+fn redact_value(value: &mut Value, tokens: &[&str; 2]) -> bool {
+    match value {
+        Value::String(text) => match redact_text(text, tokens) {
+            Some(redacted) => {
+                *text = redacted;
+                true
+            }
+            None => false,
+        },
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= redact_value(item, tokens);
+            }
+            changed
+        }
+        Value::Object(object) => {
+            let mut changed = false;
+            let mut keys = Vec::new();
+            object.retain(|key, value| {
+                changed |= redact_value(value, tokens);
+                if let Some(key) = redact_text(key, tokens) {
+                    keys.push((key, value.take()));
+                    false
+                } else {
+                    true
+                }
+            });
+            changed |= !keys.is_empty();
+            let mut collisions = 0usize;
+            for (mut key, value) in keys {
+                // Do not discard a value when its redacted key collides.
+                let base = key.len();
+                while object.contains_key(&key) {
+                    collisions += 1;
+                    key.truncate(base);
+                    key.push_str(REDACTED);
+                    // Fullwidth digits keep the synthetic suffix out of the ASCII token alphabet.
+                    key.extend(
+                        collisions
+                            .to_string()
+                            .bytes()
+                            .map(|digit| char::from_u32(0xff10 + u32::from(digit - b'0')).unwrap()),
+                    );
+                }
+                object.insert(key, value);
+            }
+            changed
+        }
+        _ => false,
     }
 }
 

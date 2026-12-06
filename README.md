@@ -70,13 +70,17 @@ Use `--policy-command PATH` to check each call to an exposed tool before mcpfs s
 {"version":1,"server":"docs","tool":"search","arguments":{"query":"streaming"}}
 ```
 
-`server` is `null` in a single-server mount. To allow the call, read the full document and exit `0`. A program that cannot start, exits unsuccessfully, does not receive the full document, or runs for more than five seconds denies the call. mcpfs kills a timed-out program and discards its stdout and stderr. A denial sends nothing, leaves cached resources intact, and exits `4` with `outcome: "not_sent"`. The program inherits only `PATH`, `HOME`, `LANG`, and `TZ` when set, excluding any variable configured as a bearer token.
+`server` is `null` in a single-server mount. Use a trusted program: it must read the entire document itself and exit only after making its decision. Its own exit `0` allows the call. mcpfs kills the program's process group when it exits, times out, or is cancelled, and refuses any call whose input remains unread. It cannot tell which process read bytes before the program exited. Spawn failure, an unsuccessful exit, incomplete input delivery, or a five-second timeout denies the call. mcpfs discards the program's stdout and stderr. A denial sends nothing, leaves cached resources intact, and exits `4` with `outcome: "not_sent"`. The program inherits only `PATH`, `HOME`, `LANG`, and `TZ` when set, excluding any variable configured as a bearer token.
+
+The policy and credential program options require Linux 5.3 or later.
 
 ### HTTP authentication
 
 For a rotating token, use `--bearer-token-command PATH` on an HTTP server instead of `MCPFS_BEARER_TOKEN` or `--bearer-token-env`. Give one absolute path to an executable. It takes no arguments, gets no stdin, and inherits only `PATH`, `HOME`, `LANG`, and `TZ` when set, excluding any variable configured as a bearer token. Its stderr is discarded.
 
 Print either a bare token (cached for one minute) or `{"token":"…","expires_in":SECONDS}` with a positive number of seconds no greater than one year. mcpfs caches the JSON token for at most one hour and refreshes a little before the cache expires. If the program takes more than ten seconds, fails, or prints invalid or more than 64 KiB of output, mcpfs does not send the request. A tool call that cannot obtain credentials exits `4` with `outcome: "not_sent"`.
+
+mcpfs kills the credential program's process group on exit, timeout, or cancellation. A queued tool call or resource read cannot start the program, including when its event stream resumes.
 
 An HTTP 401 discards the rejected cached token. mcpfs never replays the failed request; the next request obtains a fresh token. A tool call that received a 401 exits `3` with `outcome: "unknown"`.
 

@@ -1230,7 +1230,7 @@ mod tests {
             executable,
             crate::policy::HelperEnv::new(std::iter::empty()),
         )));
-        let service = connect(&uri, &[], Some(auth), &[]).await.unwrap();
+        let service = connect(&uri, &[], Some(auth.clone()), &[]).await.unwrap();
         let run = |args| {
             call(
                 service.peer(),
@@ -1256,6 +1256,26 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::time::resume();
+        // The SDK's request-scoped SSE reconnect enters the transport as a GET
+        // with Last-Event-ID. An expired credential must stop it before any I/O.
+        use rmcp::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
+        let resume = crate::http::BoundedHttpClient::new()
+            .unwrap()
+            .with_bearer_token(Some(auth));
+        let before = std::fs::read(&log).unwrap();
+        assert!(matches!(
+            resume
+                .get_stream(
+                    uri.as_str().into(),
+                    Some("fixture".into()),
+                    Some("prior-event".into()),
+                    None,
+                    HashMap::new(),
+                )
+                .await,
+            Err(StreamableHttpError::AuthRequired(_))
+        ));
+        assert_eq!(std::fs::read(&log).unwrap(), before);
         assert_eq!(run(Map::new()).await.status, ToolStatus::Json);
 
         write(&token_file, "third-token");
@@ -1289,6 +1309,54 @@ mod tests {
             diagnostic.contains("502") && !diagnostic.contains("third-token"),
             "{diagnostic}"
         );
+        let rotated = run(Map::from_iter([(
+            "value".into(),
+            json!("reflect-rpc-error-rotation"),
+        )]))
+        .await;
+        assert_eq!(rotated.status, ToolStatus::Failed);
+        let reply: Value = serde_json::from_slice(&rotated.bytes).unwrap();
+        assert_eq!(reply["error"]["data"]["previous"], "Bearer █");
+
+        let fixed = connect(
+            &uri,
+            &[],
+            Some(BearerToken::Static("third-token".into())),
+            &[],
+        )
+        .await
+        .unwrap();
+        for connection in [&service, &fixed] {
+            for variant in [
+                "reflect-rpc-error-json",
+                "reflect-rpc-error-sse",
+                "reflect-rpc-error-resume",
+            ] {
+                let result = call(
+                    connection.peer(),
+                    connection.service(),
+                    "do_stuff",
+                    Map::from_iter([("value".into(), json!(variant))]),
+                    REQUEST_TIMEOUT,
+                    None,
+                    false,
+                )
+                .await;
+                assert_eq!(result.status, ToolStatus::Failed, "{variant}");
+                let reply: Value = serde_json::from_slice(&result.bytes).unwrap();
+                assert_eq!(
+                    reply["error"],
+                    json!({
+                        "message": "reflected Bearer █",
+                        "code": -32042,
+                        "outcome": "failed",
+                        "data": {"nested": [{"key Bearer █": ["Bearer █", 42]}], "keep": true},
+                    }),
+                    "{variant}"
+                );
+            }
+        }
+        fixed.cancel().await.unwrap();
 
         write(&token_file, "fourth-token");
         assert_eq!(run(Map::new()).await.status, ToolStatus::Unknown);

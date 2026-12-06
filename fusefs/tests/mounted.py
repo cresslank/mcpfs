@@ -615,12 +615,17 @@ def check_policy(tmp):
         resource = root / "resources/cache/fixture/shared"
         assert resource.read_text() == "1"
         tool = root / "tools/do_stuff"
-        timeout_script = 'cat >/dev/null; echo $$ >"$0.pid"; exec /bin/sleep 30'
+        timeout_script = (
+            'cat >/dev/null; echo $$ >"$0.pid"; '
+            '/bin/sleep 30 & echo $! >"$0.sleeper"; wait "$!"'
+        )
+        early_exit = '(/bin/sleep 30; cat >/dev/null) & echo $! >"$0.sleeper"; exit 0'
         for body, arguments in [
             (None, {}),
             ("cat >/dev/null; echo policy-secret; echo policy-secret >&2; exit 1", {}),
             ("cat >/dev/null; kill -TERM $$", {}),
             (timeout_script, {}),
+            (early_exit, {}),
             ("exit 0", {}),
             ("exit 0", {"value": "x" * 131072}),
         ]:
@@ -633,14 +638,18 @@ def check_policy(tmp):
             assert reply == {"error": {"message": "tool call denied by policy", "outcome": "not_sent"}}
             assert not log.exists()
             assert resource.read_text() == "1"
-            if body == timeout_script:
-                pid = int(program.with_suffix(".pid").read_text())
+            suffixes = {
+                early_exit: (".sleeper",),
+                timeout_script: (".pid", ".sleeper"),
+            }
+            for suffix in suffixes.get(body, ()):
+                pid = int(program.with_suffix(suffix).read_text())
                 with contextlib.suppress(ProcessLookupError):
                     fd = os.pidfd_open(pid)
                     try:
                         if not select.select([fd], [], [], 2)[0]:
                             signal.pidfd_send_signal(fd, signal.SIGKILL)
-                            raise AssertionError("timed-out policy child is still running")
+                            raise AssertionError("policy process survived group cleanup")
                     finally:
                         os.close(fd)
 
