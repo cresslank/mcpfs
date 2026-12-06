@@ -938,9 +938,14 @@ mod tests {
         // The skills extension allows an empty settings object; directoryRead defaults to false.
         let command = server_command("--empty-skills-extension");
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
-        let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-            .await
-            .unwrap();
+        let tree = catalog(
+            service.peer(),
+            &[],
+            &ScriptPaths::guest("mcpfs".into()),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
         assert!(tree.node(ROOT).unwrap().child("skills").is_some());
         service.cancel().await.unwrap();
     }

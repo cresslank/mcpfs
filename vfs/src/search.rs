@@ -212,7 +212,8 @@ mod tests {
         .unwrap();
         add_resource(&mut paths, child, Entry::resource(child, &Value::Null)).unwrap();
         let tree = Tree::build(paths).unwrap();
-        let index = script(Path::new("mcpfs"), &tree, &CatalogBudget::default()).unwrap();
+        let scripts = ScriptPaths::guest("mcpfs".into());
+        let index = script(&scripts, &tree, &CatalogBudget::default()).unwrap();
         let row = std::str::from_utf8(&index)
             .unwrap()
             .lines()
