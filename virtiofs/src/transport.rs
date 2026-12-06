@@ -9,7 +9,7 @@ use fuse_backend_rs::abi::fuse_abi::{
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
 use fuse_backend_rs::transport::{FuseBuf, Reader, VirtioFsWriter, Writer};
-use mcpfs_ioctl::{FRAME, Prepared, RUN};
+use mcpfs_ioctl::{FRAME, Prepared, RUN, RUN_JSON};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost::vhost_user::{Error as VhostError, Listener};
@@ -239,7 +239,7 @@ impl Backend {
             let mut input = [0; FRAME];
             body.read_exact(&mut input[..in_size])?;
             // Take capacity before RUN seals the input so EAGAIN can be retried.
-            let slot = if request.cmd == RUN && in_size == 0 && out_size == 0 {
+            let slot = if matches!(request.cmd, RUN | RUN_JSON) && in_size == 0 && out_size == 0 {
                 let Ok(slot) = self.calls.clone().try_acquire_owned() else {
                     return job.error(&header, libc::EAGAIN);
                 };

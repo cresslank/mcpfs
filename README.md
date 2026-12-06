@@ -169,6 +169,10 @@ Pass `{}` for a call without arguments. With no arguments the tool reports a usa
 
 A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim.
 
+Pass `--json` to print the full MCP result object, retaining both `content` and `structuredContent` when present, as well as `isError` and `_meta` when supplied. This does not change errors or exit statuses.
+
+Pass `--media-dir DIR` or `--media-dir=DIR` to get the full result and save its image and audio blocks as files. Each saved block has an absolute `path` in place of its base64 `data`. The directory must already exist; otherwise the command exits 2 before sending the call. Files use the tool's filename, a counter, and an extension chosen from a fixed MIME-type table (`.bin` for unknown types). They have mode `0600` and never overwrite existing files. If extraction fails, the command exits 3 with a stderr diagnostic and no JSON on stdout. Files created before the failure may remain.
+
 | Exit status | Meaning | `error.outcome` on stdout |
 | --- | --- | --- |
 | `0` | The server returned a successful result. | |
@@ -181,13 +185,15 @@ JSON-RPC errors preserve the server's `code`, `message`, and optional `data` in 
 
 JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pretty=false` to select compact output. Both JSON modes preserve newlines inside strings as JSON escapes and end the document with a newline. Plain text keeps its original line endings.
 
-Use `--` before a tool field named `help` or `pretty`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
+Use `--` before a tool field named `help`, `pretty`, `json`, or `media-dir`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
 
 ### Mount cache
 
 Each server keeps up to 256 entries and 16 MiB of resource and skill contents and MIME metadata in memory. Entries live for up to 30 seconds. A resource's shorter `ttlMs` takes precedence, including zero. Discovery builds each distinct skill file once per server. Its paths under `resources/` and `skills/` are hard links to the same inode. Repeated manifest declarations must agree on the file's digest and size. Each open file keeps its own snapshot across expiry and invalidation.
 
 The driver updates a resource's modification time when an open observes different bytes. Reads of identical bytes preserve that timestamp. Attribute lookups use the last observed metadata without fetching the resource.
+
+Each mount retains at most 1 MiB of observed MIME strings. When a new value does not fit, extended attribute lookups fall back to the advertised MIME type, if any.
 
 Each invocation sends at most one MCP request. A tool call clears its server's cached resource and skill contents when it finishes. After an unknown outcome, new opens go to the server without caching the returned bytes for 30 seconds; already open files keep their snapshots. Concurrent opens waiting for the same read share its result, including failures. A later open can retry a failed read.
 
@@ -212,8 +218,9 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | ioctl | Linux encoding | Operation |
 | --- | --- | --- |
 | APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
-| RUN | `_IO('M', 0x71)` | Seal the arguments and start one invocation. Returns zero on acceptance, without waiting for a result. |
+| RUN | `_IO('M', 0x71)` | Seal the arguments and start one invocation with default result projection. Returns zero on acceptance, without waiting for a result. |
 | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. While the call is pending, returns `EAGAIN`. A nonempty frame carries status 1 (JSON), 2 (server reported failure), 3 (verbatim text encoded as a JSON string), 4 (unknown outcome), or 5 (not sent). A zero-length frame means EOF. |
+| RUN_JSON | `_IO('M', 0x73)` | Start the invocation in full-result mode. Otherwise behaves like RUN, including failure statuses. |
 
 The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. Closing the invocation's file handle requests best-effort cancellation of any pending call and frees its buffers.
 
@@ -221,7 +228,9 @@ The five-second default deadline covers sending and waiting for a reply, with up
 
 Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
 
-Each virtio-fs connection admits up to eight deferred opens and eight tool calls at once. It supports up to 1,024 open files, 64 MiB of open resource snapshots, and a separate 64 MiB for buffered tool input and output. A resource snapshot counts against the limit for each open handle, even when it shares cached bytes. The guest receives `EAGAIN` when deferred work slots are full, `EMFILE` when the open-file limit is reached, and `ENOSPC` when a byte budget is exhausted. Closing a file releases its snapshot and any unread tool output. Draining tool output also frees its buffer. `NEXT` can return `ENOSPC` after the remote tool has executed if there is insufficient room to buffer its result; the helper reports an unknown outcome.
+A local FUSE mount admits up to 64 deferred opens and 64 concurrent tool calls. It supports up to 512 open files, 128 MiB of open resource snapshots, and a separate 256 MiB of buffered tool input and output. These allowances leave room for several agents on one mount while bounding what the daemon retains. A virtio-fs connection admits eight deferred opens and eight tool calls and supports 1,024 open files, 64 MiB of open resource snapshots, and 64 MiB of buffered tool input and output.
+
+A resource snapshot counts against the limit for each open handle, even when it shares cached bytes. Opens fail with `EAGAIN` when deferred work slots are full, `EMFILE` at the open-file limit, or `ENOSPC` when the snapshot budget is exhausted. If the helper hits a limit before sending the call, it exits 4 with `not_sent` and names the limit. Closing a file frees its snapshot and any unread tool output. Draining tool output also frees its buffer. If the call ran but its result exceeds the available buffer, `NEXT` returns `ENOSPC` and the helper reports an unknown outcome. Temporary allocations while fetching or decoding responses are not included in the retained-byte limits.
 
 ## Tests
 

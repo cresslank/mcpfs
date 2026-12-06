@@ -21,6 +21,8 @@ usage_error() {
 fields=()
 raw=()
 pretty=
+json=
+media_dir=
 declared_options=
 local_options=true
 while (( $# )); do
@@ -28,6 +30,26 @@ while (( $# )); do
     case $1 in
       --help) show_help; exit ;;
       --help=*) usage_error '--help takes no value.' ;;
+      --json)
+        [[ -z $json ]] || usage_error 'Duplicate option --json.'
+        json=true
+        shift
+        continue
+        ;;
+      --json=*) usage_error '--json takes no value.' ;;
+      --media-dir|--media-dir=*)
+        [[ -z $media_dir ]] || usage_error 'Duplicate option --media-dir.'
+        if [[ $1 == *=* ]]; then
+          media_dir=${1#*=}
+        else
+          (( $# >= 2 )) && [[ $2 != --* ]] || usage_error '--media-dir needs a directory. Use --media-dir=DIR for a path starting with --.'
+          shift
+          media_dir=$1
+        fi
+        [[ -n $media_dir ]] || usage_error '--media-dir needs a directory.'
+        shift
+        continue
+        ;;
       --) local_options=false; shift; continue ;;
     esac
   fi
@@ -83,6 +105,8 @@ if [[ $required_names == '!' ]]; then
   usage_error 'Cannot check the required arguments for this tool.'
 fi
 if [[ $pretty == true ]]; then args+=(--pretty); fi
+if [[ $json == true ]]; then args+=(--json); fi
+if [[ -n $media_dir ]]; then args+=(--media-dir "$media_dir"); fi
 if [[ -n $required_names ]]; then args+=(--required "$required_names"); fi
 if (( ${#fields[@]} )); then
   args+=(--fields "${fields[@]}")

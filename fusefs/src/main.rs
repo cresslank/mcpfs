@@ -38,7 +38,7 @@ fn mount(args: &[OsString]) -> Result<bool> {
         let (vfs, mut sessions) = tokio::select! {
             biased;
             _ = &mut stop => return Ok(true),
-            result = Vfs::connect(servers, &scripts, None) => result?,
+            result = Vfs::connect(servers, &scripts, Some(fs::OPEN_LIMITS)) => result?,
         };
         let fs = fs::Mount::new(vfs, Handle::current());
         let mounted = serve(fs, mountpoint, &mut sessions, stop).await;

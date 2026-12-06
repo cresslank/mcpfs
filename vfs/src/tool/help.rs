@@ -196,7 +196,7 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
 
 // Fixed help is also used when the option table is omitted, so detailed help
 // cannot advertise named options the script will reject.
-const SHORT_HEADER: &[u8] = b"# USAGE\n#   Pass a JSON object as an argument, or pass - to read it from stdin.\n#   Pass {} for a call without arguments. Use --pretty to indent JSON output.\n#   Required top-level arguments are checked for plain object schemas.\n#\n# Detailed help omitted because the tool metadata exceeds the display or option limit.\n";
+const SHORT_HEADER: &[u8] = b"# USAGE\n#   Pass a JSON object as an argument, or pass - to read it from stdin.\n#   Pass {} for a call without arguments. Use --pretty to indent JSON output.\n#   Use --json for the full result or --media-dir DIR to save image and audio files.\n#   Required top-level arguments are checked for plain object schemas.\n#\n# Detailed help omitted because the tool metadata exceeds the display or option limit.\n";
 
 // Charge each node, key and string before sorting properties or formatting JSON.
 fn fits_help_budget(value: &Value, remaining: &mut usize, depth: usize) -> bool {
@@ -347,7 +347,7 @@ fn schema(
         work.0.ok_or(fmt::Error)?;
         let named = flags && option_type != "json-only" && super::is_option_name(name);
         let prefix = match *name {
-            "help" | "pretty" if named => "-- --",
+            "help" | "pretty" | "json" | "media-dir" if named => "-- --",
             _ if named => "--",
             _ => "",
         };
@@ -440,15 +440,16 @@ fn render(
     line(out, 2, &visible(name))?;
     out.write_str("\nDESCRIPTION\n")?;
     line(out, 2, description)?;
+    const OUTPUT_OPTIONS: &str = "[--pretty] [--json] [--media-dir DIR]";
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if has_named_options {
-        writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
+        writeln!(out, "  {command} {OUTPUT_OPTIONS} TOOL_OPTIONS")?;
     }
     write!(
         out,
-        "  {command} [--pretty] - < input.json\n  {command} [--pretty] 'JSON_OBJECT'\n\n  Pass {{}} for a call without arguments.\n"
+        "  {command} {OUTPUT_OPTIONS} - < input.json\n  {command} {OUTPUT_OPTIONS} 'JSON_OBJECT'\n\n  Pass {{}} for a call without arguments.\n"
     )?;
-    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n")?;
+    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --json  Print the full MCP tool result instead of the default projection.\n  --media-dir DIR  Like --json, but save image and audio blocks in an existing directory.\n  --  Pass remaining options to the tool, including fields named help, pretty, json or media-dir.\n")?;
     if has_named_options {
         out.write_str("\nUndeclared options require explicit additionalProperties in the schema.\nPositional and stdin JSON are not restricted to declared names.\n")?;
     }

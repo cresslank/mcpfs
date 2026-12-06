@@ -57,6 +57,18 @@ RESULTS = {
         ],
     },
 }
+RESULTS["envelope"] = {
+    "content": [
+        *RESULTS["mixed"]["content"],
+        {"type": "audio", "data": "AwQ=", "mimeType": "audio/x-unknown"},
+    ],
+    "structuredContent": {"selected": True},
+    "isError": False,
+    "_meta": {"fixture.example/result": {"version": 1}},
+}
+RESULTS["invalid-media"] = {
+    "content": [{"type": "image", "data": "invalid!", "mimeType": "image/png"}]
+}
 CAPS = {
     "resources": {},
     "tools": {},

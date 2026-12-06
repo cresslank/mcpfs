@@ -102,7 +102,7 @@ pub enum ToolStatus {
 }
 
 pub struct ToolOutput {
-    /// Compact JSON, including the encoded string for verbatim text.
+    /// A compact JSON projection, complete tool result, or error diagnostic.
     pub bytes: Vec<u8>,
     pub status: ToolStatus,
 }
@@ -136,7 +136,7 @@ struct OpenFile {
     _snapshot: Option<OwnedSemaphorePermit>,
 }
 
-/// Optional limits for adapters serving untrusted filesystem clients.
+/// Optional limits for concurrent file opens and their retained snapshots.
 pub struct OpenLimits {
     pub handles: usize,
     pub snapshot_bytes: usize,
@@ -164,12 +164,7 @@ struct Handles {
 }
 
 impl Handles {
-    fn observe(
-        &mut self,
-        ino: u64,
-        mut resource: ObservedResource,
-        limit_mime: bool,
-    ) -> SystemTime {
+    fn observe(&mut self, ino: u64, mut resource: ObservedResource) -> SystemTime {
         let previous = self.observed.get(&ino);
         if let Some(previous) = previous {
             let unchanged = previous.digest == resource.digest;
@@ -197,9 +192,8 @@ impl Handles {
         self.observed_mime_bytes -= previous
             .and_then(|entry| entry.mime.as_ref())
             .map_or(0, String::capacity);
-        if limit_mime
-            && self.observed_mime_bytes + resource.mime.as_ref().map_or(0, String::capacity)
-                > MAX_OBSERVED_MIME_BYTES
+        if self.observed_mime_bytes + resource.mime.as_ref().map_or(0, String::capacity)
+            > MAX_OBSERVED_MIME_BYTES
         {
             resource.mime = None;
         }
@@ -409,7 +403,6 @@ impl Vfs {
                     fetched,
                     modified: self.mounted,
                 },
-                self.open_budget.is_some(),
             )
         } else {
             self.mounted
@@ -519,6 +512,7 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
         released: oneshot::Receiver<()>,
+        full_result: bool,
     ) -> Result<ToolOutput, FsError> {
         self.validate_tool(ino, fh)?;
         let node = self.node(ino)?;
@@ -533,6 +527,7 @@ impl Vfs {
             arguments,
             backend.request_timeout,
             Some(released),
+            full_result,
         )
         .await;
         // A known failure can also have changed remote state. An unknown
@@ -571,21 +566,32 @@ mod tests {
         let mut handles = Handles::default();
         let ino = ROOT + 1;
 
-        handles.observe(ino, resource(0, 1, Some("text/plain")), true);
+        handles.observe(ino, resource(0, 1, Some("text/plain")));
         let retained_mime_bytes = handles.observed_mime_bytes;
-        handles.observe(ino, resource(1, 1, None), true);
+        handles.observe(ino, resource(1, 1, None));
         assert_eq!(handles.observed[&ino].mime.as_deref(), Some("text/plain"));
         assert_eq!(handles.observed_mime_bytes, retained_mime_bytes);
 
-        handles.observe(ino, resource(2, 1, Some("text/markdown")), true);
+        handles.observe(ino, resource(2, 1, Some("text/markdown")));
         assert_eq!(
             handles.observed[&ino].mime.as_deref(),
             Some("text/markdown")
         );
 
-        handles.observe(ino, resource(3, 2, None), true);
+        handles.observe(ino, resource(3, 2, None));
         assert!(handles.observed[&ino].mime.is_none());
         assert_eq!(handles.observed_mime_bytes, 0);
+
+        let mime = "m".repeat(MAX_OBSERVED_MIME_BYTES / 16);
+        for index in 0..16 {
+            handles.observe(ino + index, resource(4, 1, Some(&mime)));
+        }
+        assert_eq!(
+            handles.observed[&(ino + 15)].mime.as_deref(),
+            Some(mime.as_str())
+        );
+        handles.observe(ino + 16, resource(4, 1, Some("text/plain")));
+        assert!(handles.observed[&(ino + 16)].mime.is_none());
     }
 
     #[test]
@@ -606,9 +612,9 @@ mod tests {
         };
         let mut handles = Handles::default();
         let ino = ROOT + 1;
-        handles.observe(ino, resource(0), false);
-        let latest = handles.observe(ino, resource(2), false);
-        let detached = handles.observe(ino, resource(1), false);
+        handles.observe(ino, resource(0));
+        let latest = handles.observe(ino, resource(2));
+        let detached = handles.observe(ino, resource(1));
         assert!(detached < latest);
         assert_eq!(handles.observed[&ino].modified, latest);
         assert_eq!(handles.observed[&ino].size, 2);

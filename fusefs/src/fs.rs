@@ -7,14 +7,24 @@ use fuser::{
     ReplyIoctl, ReplyOpen, ReplyXattr, Request,
 };
 use mcpfs_ioctl::{Ioctls, Prepared, errno, listxattr};
-use mcpfs_vfs::{Attr, FileKind, Vfs};
+use mcpfs_vfs::{Attr, FileKind, OpenLimits, Vfs};
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 
 const TTL: Duration = Duration::from_secs(1);
+
+pub(crate) const OPEN_LIMITS: OpenLimits = OpenLimits {
+    handles: 512,
+    snapshot_bytes: 128 * 1024 * 1024,
+};
+const DEFERRED_OPENS: usize = 64;
+const TOOL_CALLS: usize = 64;
+const TOOL_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) struct Mount {
     vfs: Arc<Vfs>,
     ioctls: Ioctls,
+    opens: Arc<Semaphore>,
     runtime: Handle,
     uid: u32,
     gid: u32,
@@ -31,7 +41,8 @@ impl Mount {
     pub(crate) fn new(vfs: Arc<Vfs>, runtime: Handle) -> Self {
         Self {
             vfs,
-            ioctls: Ioctls::default(),
+            ioctls: Ioctls::with_byte_limit(TOOL_BUFFER_BYTES).with_call_limit(TOOL_CALLS),
+            opens: Arc::new(Semaphore::new(DEFERRED_OPENS)),
             runtime,
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
@@ -118,8 +129,12 @@ impl Filesystem for Mount {
         if flags & libc::O_ACCMODE != libc::O_RDONLY {
             return reply.error(libc::EROFS);
         }
+        let Ok(slot) = self.opens.clone().try_acquire_owned() else {
+            return reply.error(libc::EAGAIN);
+        };
         let vfs = self.vfs.clone();
         self.runtime.spawn(async move {
+            let _slot = slot;
             match vfs.open(ino).await {
                 Ok(opened) => {
                     let flags = if opened.immutable {
