@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import signal
@@ -14,9 +15,9 @@ import time
 from pathlib import Path
 
 
-def invoke(path, value, *, expected=0):
+def invoke(path, value, *flags, expected=0):
     result = subprocess.run(
-        [path, "-"], input=json.dumps(value), text=True, capture_output=True, timeout=20
+        [path, *flags, "-"], input=json.dumps(value), text=True, capture_output=True, timeout=20
     )
     assert result.returncode == expected, (result.stderr, result.stdout[:200])
     return json.loads(result.stdout)
@@ -91,7 +92,7 @@ def check(root, call_log, request_log):
     assert json.loads(os.getxattr(tool, "user.mcp.input_schema"))["type"] == "object"
     assert os.getxattr(tool, "user.mcp.output_schema") == os.getxattr(tool, "user.mcp.input_schema")
     check_tool_cli(tool, call_log)
-    check_tool_results(tool.with_name("result_format"))
+    check_tool_results(tool.with_name("result_format"), call_log)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         values = [{"value": str(i) + "x" * 12000} for i in range(6)]
         results = list(pool.map(lambda v: invoke(tool, v), values))
@@ -151,7 +152,7 @@ def check_tool_cli(tool, call_log):
     assert json.loads(result) == {"extra": 7}
 
 
-def check_tool_results(tool):
+def check_tool_results(tool, call_log):
     def output(value, *flags):
         return subprocess.check_output([tool, *flags, "--value", value], timeout=10)
 
@@ -172,6 +173,63 @@ def check_tool_results(tool):
     ]
     assert compact == (json.dumps(content, separators=(",", ":")) + "\n").encode()
     assert pretty.count(b"\n") > 1
+
+    projected = {"selected": True}
+    assert json.loads(output("envelope")) == projected
+    raw = output("envelope", "--json")
+    result = json.loads(raw)
+    assert result == {
+        "resultType": "complete",
+        "content": [
+            *content,
+            {"type": "audio", "data": "AwQ=", "mimeType": "audio/x-unknown"},
+        ],
+        "structuredContent": projected,
+        "isError": False,
+        "_meta": {"fixture.example/result": {"version": 1}},
+    }
+    assert raw == (json.dumps(result, separators=(",", ":")) + "\n").encode()
+    formatted = output("envelope", "--json", "--pretty")
+    assert formatted.count(b"\n") > 1 and json.loads(formatted) == result
+    assert json.loads(output("null", "--json"))["structuredContent"] is None
+    assert json.loads(output("text", "--json"))["content"][0]["text"] == "first\nsecond\r\nlast"
+
+    with tempfile.TemporaryDirectory(dir=call_log.parent, prefix="media dir ") as tmp:
+        directory = Path(tmp)
+        first = directory / "result_format-1.png"
+        first.write_bytes(b"leave this file alone")
+        extracted = json.loads(output("envelope", "--media-dir", tmp))
+        assert first.read_bytes() == b"leave this file alone"
+        for index, (filename, data) in enumerate(
+            [("result_format-2.png", b"\x01\x02"), ("result_format-3.bin", b"\x03\x04")], 1
+        ):
+            block = extracted["content"][index]
+            assert "data" not in block
+            path = Path(block.pop("path"))
+            assert path == directory / filename
+            assert path.read_bytes() == data
+            assert path.stat().st_mode & 0o777 == 0o600
+            block["data"] = result["content"][index]["data"]
+        assert extracted == result
+
+        before = call_log.read_bytes()
+        for invalid in [directory / "missing", first]:
+            proc = subprocess.run(
+                [tool, f"--media-dir={invalid}", "--value=envelope"],
+                capture_output=True,
+                timeout=10,
+            )
+            assert proc.returncode == 2 and b"existing directory" in proc.stderr
+            assert not proc.stdout
+        assert call_log.read_bytes() == before
+        proc = subprocess.run(
+            [tool, f"--media-dir={tmp}", "--value=invalid-media"],
+            capture_output=True,
+            timeout=10,
+        )
+        assert proc.returncode == 3 and b"invalid media base64" in proc.stderr
+        assert not proc.stdout
+        assert call_log.read_bytes() == before + b"result_format\n"
 
 
 def check_cache(root, call_log):
@@ -227,18 +285,18 @@ def check_cache(root, call_log):
 
     for name, error_field in [("fail", "isError"), ("rpc_error", "error")]:
         before = calls(name)
-        for _ in range(2):
-            result = invoke(root / f"tools/{name}", {}, expected=1)
-            assert result["error"]["outcome"] == "failed"
-            if error_field == "error":
-                assert result["error"] == {
-                    "outcome": "failed",
-                    "message": "tool rpc error",
-                    "code": -32042,
-                    "data": {"fixture": True},
-                }
-            else:
-                assert result["isError"] is True
+        result = invoke(root / f"tools/{name}", {}, expected=1)
+        assert result == invoke(root / f"tools/{name}", {}, "--json", expected=1)
+        assert result["error"]["outcome"] == "failed"
+        if error_field == "error":
+            assert result["error"] == {
+                "outcome": "failed",
+                "message": "tool rpc error",
+                "code": -32042,
+                "data": {"fixture": True},
+            }
+        else:
+            assert result["isError"] is True
         assert calls(name) == before + 2
         print(f"{name}: exit 1 (failed), RPC code {result['error'].get('code')}")
 
@@ -281,7 +339,7 @@ def check_resource_notifications(root):
         time.sleep(0.01)
 
 
-def check_concurrent_requests(root, gate):
+def check_concurrent_requests(root, gate, call_log):
     tools = root / "tools"
 
     def check_independent_requests():
@@ -300,6 +358,39 @@ def check_concurrent_requests(root, gate):
             eventually(lambda: (gate / "started").exists(), "tool never reached MCP")
             pool.submit(check_independent_requests).result(timeout=10)
             assert not held.done()
+            with contextlib.ExitStack() as stack:
+                tool = tools / "do_stuff"
+                frame = b"\x02\0\0\0{}".ljust(4096, b"\0")
+                append = (1 << 30) | (len(frame) << 16) | (ord("M") << 8) | 0x70
+                run = (ord("M") << 8) | 0x71
+
+                def hold(file):
+                    fcntl.ioctl(file, append, frame)
+                    assert fcntl.ioctl(file, run) == 0
+
+                def lookup():
+                    proc = subprocess.run(
+                        [tools / "lookup", "--json", "{}"], capture_output=True, timeout=5
+                    )
+                    result = json.loads(proc.stdout)
+                    if proc.returncode == 0:
+                        assert result["structuredContent"] == {}
+                        return True
+                    assert proc.returncode == 4, (proc.returncode, proc.stderr, result)
+                    error = result["error"]
+                    assert error["outcome"] == "not_sent"
+                    assert "concurrent tool call limit" in error["message"]
+                    return False
+
+                before = call_log.read_text().splitlines().count("lookup")
+                for _ in range(62):
+                    hold(stack.enter_context(tool.open("rb")))
+                with tool.open("rb") as last:
+                    hold(last)
+                    assert not lookup()
+                    assert call_log.read_text().splitlines().count("lookup") == before
+                eventually(lookup, "released call did not return its slot")
+                assert call_log.read_text().splitlines().count("lookup") == before + 1
         finally:
             (gate / "release").touch()
         assert held.result(timeout=5) == {"foo": 1}
@@ -538,8 +629,11 @@ def main():
                 check_resource_notifications(root)
         gate = Path(tmp) / "gate"
         gate.mkdir()
-        with mounted(Path(tmp) / "concurrent", server_args=("--hold-tool", gate)) as (root, _):
-            check_concurrent_requests(root, gate)
+        gate_calls = gate / "calls"
+        with mounted(
+            Path(tmp) / "concurrent", server_args=("--hold-tool", gate, "--call-log", gate_calls)
+        ) as (root, _):
+            check_concurrent_requests(root, gate, gate_calls)
         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as (root, _):
             check_merged_catalog(root)
         check_lifecycle(Path(tmp) / "lifecycle")

@@ -1022,6 +1022,7 @@ pub(crate) async fn call(
     args: Map<String, Value>,
     deadline: Duration,
     released: Option<oneshot::Receiver<()>>,
+    full_result: bool,
 ) -> ToolOutput {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
@@ -1037,6 +1038,8 @@ pub(crate) async fn call(
             let mut result = serde_json::to_value(&result)?;
             result["error"] = json!({"message": "tool returned isError", "outcome": "failed"});
             (serde_json::to_vec(&result), ToolStatus::Failed)
+        } else if full_result {
+            (serde_json::to_vec(&result), ToolStatus::Json)
         } else if let Some(value) = &result.structured_content {
             (serde_json::to_vec(value), ToolStatus::Json)
         } else if let [ContentBlock::Text(text)] = result.content.as_slice()
@@ -1167,6 +1170,7 @@ mod tests {
                 Map::new(),
                 REQUEST_TIMEOUT,
                 None,
+                false,
             )
             .await;
             assert_eq!(result.status, ToolStatus::Json);
@@ -1283,6 +1287,7 @@ mod tests {
                 sleep(duration),
                 deadline,
                 None,
+                false,
             )
         };
         let timed_out = run(short * 2, short).await;
@@ -1383,7 +1388,8 @@ mod tests {
                     "do_stuff",
                     Map::new(),
                     REQUEST_TIMEOUT,
-                    None
+                    None,
+                    false,
                 ),
                 stalled
             );
@@ -1398,6 +1404,7 @@ mod tests {
                 Map::new(),
                 REQUEST_TIMEOUT,
                 None,
+                false,
             )
             .await;
             assert_eq!(result.status, ToolStatus::Json);

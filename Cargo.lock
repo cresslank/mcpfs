@@ -765,6 +765,7 @@ name = "mcpfs-ioctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "mcpfs-vfs",
  "nix 0.29.0",

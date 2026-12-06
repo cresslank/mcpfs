@@ -81,10 +81,14 @@ fn decode_with_stdin(output: Output, stdin: impl Read) -> Result<Value> {
         &words[..3],
         ["/a b/c'd", "invoke", "mounted tool"].map(OsString::from)
     );
-    let args = &words[3..];
-    let args = args
-        .strip_prefix(&[OsString::from("--pretty")])
-        .unwrap_or(args);
+    let mut args = &words[3..];
+    loop {
+        match args {
+            [flag, rest @ ..] if flag == "--pretty" || flag == "--json" => args = rest,
+            [flag, _, rest @ ..] if flag == "--media-dir" => args = rest,
+            _ => break,
+        }
+    }
     Ok(serde_json::from_slice(&parse_input(args, stdin)?)?)
 }
 
@@ -99,7 +103,8 @@ fn manual_formats_input_and_output_as_text() {
     );
     let manual = String::from_utf8(output.stdout).unwrap();
     assert!(manual.contains("DESCRIPTION\n  Pick a size.\n  Return the result."));
-    assert!(manual.contains("-- --pretty=VALUE or -- --help=VALUE"));
+    assert!(manual.contains("--json  Print the full MCP tool result"));
+    assert!(manual.contains("--media-dir DIR  Like --json"));
     assert_eq!(
         manual.split_once("INPUT SCHEMA\n").unwrap().1,
         "  --count (required)  integer
@@ -125,9 +130,13 @@ OUTPUT SCHEMA
 fn invocation_requires_explicit_input() {
     let desc = json!({"name":"list", "inputSchema":{"type":"object"}});
     let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
-    assert!(help.contains("list [--pretty] - < input.json"));
-    assert!(!help.contains("list [--pretty]\n"));
-    for args in [&[][..], &["--pretty"][..]] {
+    assert!(help.contains("list [--pretty] [--json] [--media-dir DIR] - < input.json"));
+    for args in [
+        &[][..],
+        &["--pretty"][..],
+        &["--json"][..],
+        &["--media-dir", "dir"][..],
+    ] {
         let output = shell(&desc, args);
         assert_eq!(output.status.code(), Some(2));
         assert!(
@@ -153,6 +162,41 @@ fn invocation_requires_explicit_input() {
         assert_eq!(
             decode_with_stdin(shell(&desc, args), stdin).unwrap(),
             expected
+        );
+    }
+}
+
+#[test]
+fn output_options_consume_only_unescaped_flags() {
+    let mut desc = descriptor();
+    desc["inputSchema"]["properties"]["json"] = json!({"type":"boolean"});
+    desc["inputSchema"]["properties"]["media-dir"] = json!({"type":"string"});
+    let manual = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    for field in ["json", "media-dir"] {
+        assert!(manual.contains(&format!("-- --{field} (optional)")));
+    }
+    let dir = "--dir with spaces;$(printf wrong)";
+    let equals = format!("--media-dir={dir}");
+    for options in [
+        vec!["--media-dir", "dir with spaces"],
+        vec![equals.as_str()],
+    ] {
+        let path = options.get(1).copied().unwrap_or(dir);
+        let args = [
+            &["--json"][..],
+            &options,
+            &["--count=1", "--", "--json=false", "--media-dir=remote"],
+        ]
+        .concat();
+        let output = shell(&desc, &args);
+        let words = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .collect::<Vec<_>>();
+        assert_eq!(&words[3..6], ["--json", "--media-dir", path]);
+        assert_eq!(
+            decoded_arguments(output).unwrap(),
+            json!({"count":1, "json":false, "media-dir":"remote"}),
         );
     }
 }
@@ -379,6 +423,17 @@ fn malformed_options_cannot_turn_into_another_argument() {
         (vec!["[]"], "expected a JSON object"),
         (vec!["--pretty=bad"], "--pretty expects true or false"),
         (vec!["--help=false"], "--help takes no value"),
+        (vec!["--json=false"], "--json takes no value"),
+        (vec!["--json", "--json"], "Duplicate option --json"),
+        (
+            vec!["--media-dir", "--count=1"],
+            "--media-dir needs a directory",
+        ),
+        (vec!["--media-dir="], "--media-dir needs a directory"),
+        (
+            vec!["--media-dir=one", "--media-dir=two"],
+            "Duplicate option --media-dir",
+        ),
         (vec!["?"], "expected a JSON object"),
         (
             vec!["--pretty", "--pretty=false"],

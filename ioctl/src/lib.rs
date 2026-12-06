@@ -1,13 +1,15 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::fs::File;
+use std::ffi::{CString, OsString};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mcpfs_vfs::{FsError, MAX_TOOL_INPUT, ToolOutput, ToolStatus, Vfs};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -18,6 +20,7 @@ const PAYLOAD: usize = FRAME - HEADER;
 pub const APPEND: u32 = nix::request_code_write!(b'M', 0x70, FRAME) as u32;
 pub const RUN: u32 = nix::request_code_none!(b'M', 0x71) as u32;
 pub const NEXT: u32 = nix::request_code_read!(b'M', 0x72, FRAME) as u32;
+pub const RUN_JSON: u32 = nix::request_code_none!(b'M', 0x73) as u32;
 pub const RESULT_JSON: i32 = 1;
 pub const RESULT_FAILED: i32 = 2;
 pub const RESULT_TEXT: i32 = 3;
@@ -202,6 +205,7 @@ impl Call {
 pub struct Ioctls {
     calls: Mutex<HashMap<u64, Arc<Mutex<Call>>>>,
     budget: ByteBudget,
+    call_limit: Option<Arc<Semaphore>>,
 }
 
 pub enum Prepared {
@@ -216,6 +220,8 @@ pub struct Run {
     released: oneshot::Receiver<()>,
     state: Arc<Mutex<Call>>,
     budget: ByteBudget,
+    slot: Option<OwnedSemaphorePermit>,
+    full_result: bool,
 }
 
 impl Ioctls {
@@ -223,7 +229,13 @@ impl Ioctls {
         Self {
             calls: Mutex::default(),
             budget: ByteBudget(Some(Arc::new(Semaphore::new(limit)))),
+            call_limit: None,
         }
+    }
+
+    pub fn with_call_limit(mut self, limit: usize) -> Self {
+        self.call_limit = Some(Arc::new(Semaphore::new(limit)));
+        self
     }
 
     pub fn clear(&self, vfs: &Vfs) {
@@ -263,11 +275,25 @@ impl Ioctls {
         let mut call = state.lock().unwrap();
         match cmd {
             APPEND if input.len() == FRAME && output == 0 => {
-                call.append(input, &self.budget)?;
+                if let Err(error) = call.append(input, &self.budget) {
+                    if error == libc::ENOSPC && self.call_limit.is_some() {
+                        *call = Call::Done;
+                    }
+                    return Err(error);
+                }
                 Ok(Prepared::Reply(0, Vec::new()))
             }
-            RUN if input.is_empty() && output == 0 => {
+            RUN | RUN_JSON if input.is_empty() && output == 0 => {
                 let (input, released) = call.begin()?;
+                let slot = if let Some(limit) = &self.call_limit {
+                    let Ok(slot) = limit.clone().try_acquire_owned() else {
+                        *call = Call::Done;
+                        return Err(libc::EAGAIN);
+                    };
+                    Some(slot)
+                } else {
+                    None
+                };
                 drop(call);
                 Ok(Prepared::Run(Run {
                     ino,
@@ -276,6 +302,8 @@ impl Ioctls {
                     released,
                     state,
                     budget: self.budget.clone(),
+                    slot,
+                    full_result: cmd == RUN_JSON,
                 }))
             }
             NEXT if input.is_empty() && output as usize == FRAME => {
@@ -296,11 +324,13 @@ impl Run {
             released,
             state,
             budget,
+            slot,
+            full_result,
         } = self;
         let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice(input.as_slice()));
         let result = match parsed.await {
             Ok(Ok(arguments)) => vfs
-                .invoke(ino, fh, arguments, released)
+                .invoke(ino, fh, arguments, released, full_result)
                 .await
                 .map_err(errno),
             Ok(Err(_)) => Err(libc::EINVAL),
@@ -312,7 +342,9 @@ impl Run {
         .unwrap_or_else(|error| {
             ToolOutput::diagnostic(ToolStatus::NotSent, io::Error::from_raw_os_error(error))
         });
-        state.lock().unwrap().finish(result, &budget);
+        let mut call = state.lock().unwrap();
+        call.finish(result, &budget);
+        drop(slot);
     }
 }
 
@@ -328,16 +360,28 @@ fn ioctl(file: &File, cmd: u32, frame: Option<&mut [u8; FRAME]>) -> io::Result<i
 }
 
 /// Send one JSON object over the script's own fd and read the complete result and status.
-fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32), ToolOutput> {
+fn invoke(path: &Path, input: &[u8], full_result: bool) -> Result<(Vec<u8>, i32), ToolOutput> {
     let problem =
         |status, action, error| ToolOutput::diagnostic(status, format!("{action}: {error}"));
-    let file = File::open(path)
-        .map_err(|error| problem(ToolStatus::NotSent, "opening mounted tool", error))?;
+    let file = File::open(path).map_err(|error| {
+        let action = match error.raw_os_error() {
+            Some(libc::EMFILE) => "opening mounted tool (open-file limit)",
+            Some(libc::EAGAIN) => "opening mounted tool (deferred open limit)",
+            _ => "opening mounted tool",
+        };
+        problem(ToolStatus::NotSent, action, error)
+    })?;
     for chunk in input.chunks(PAYLOAD) {
-        ioctl(&file, APPEND, Some(&mut frame(chunk)))
-            .map_err(|error| problem(ToolStatus::NotSent, "appending ioctl arguments", error))?;
+        ioctl(&file, APPEND, Some(&mut frame(chunk))).map_err(|error| {
+            let action = match error.raw_os_error() {
+                Some(libc::ENOSPC) => "appending ioctl arguments (tool buffer byte limit)",
+                Some(libc::E2BIG) => "appending ioctl arguments (tool input size limit)",
+                _ => "appending ioctl arguments",
+            };
+            problem(ToolStatus::NotSent, action, error)
+        })?;
     }
-    ioctl(&file, RUN, None).map_err(|error| {
+    ioctl(&file, if full_result { RUN_JSON } else { RUN }, None).map_err(|error| {
         let status = match error.raw_os_error() {
             Some(
                 libc::EAGAIN
@@ -349,7 +393,12 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32), ToolOutput> {
             ) => ToolStatus::NotSent,
             _ => ToolStatus::Unknown,
         };
-        problem(status, "starting mounted tool", error)
+        let action = if error.raw_os_error() == Some(libc::EAGAIN) {
+            "starting mounted tool (concurrent tool call limit)"
+        } else {
+            "starting mounted tool"
+        };
+        problem(status, action, error)
     })?;
     let mut status = 0;
     let mut bytes = Vec::new();
@@ -363,7 +412,14 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32), ToolOutput> {
                 delay = (delay * 2).min(Duration::from_millis(50));
                 continue;
             }
-            Err(error) => return Err(problem(ToolStatus::Unknown, "reading ioctl result", error)),
+            Err(error) => {
+                let action = if error.raw_os_error() == Some(libc::ENOSPC) {
+                    "reading ioctl result (tool buffer byte limit)"
+                } else {
+                    "reading ioctl result"
+                };
+                return Err(problem(ToolStatus::Unknown, action, error));
+            }
         };
         let chunk = payload(&buf).map_err(|error| {
             problem(
@@ -393,23 +449,165 @@ impl std::fmt::Display for ToolInputError {
 
 impl std::error::Error for ToolInputError {}
 
-pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<u8> {
-    let (pretty, args) = match args {
-        [flag, args @ ..] if flag == "--pretty" => (true, args),
-        _ => (false, args),
-    };
+pub fn invoke_cli(file: &Path, mut args: &[OsString]) -> Result<u8> {
+    let mut pretty = false;
+    let mut json = false;
+    let mut media = None;
+    loop {
+        match args {
+            [flag, rest @ ..] if flag == "--pretty" => {
+                pretty = true;
+                args = rest;
+            }
+            [flag, rest @ ..] if flag == "--json" => {
+                json = true;
+                args = rest;
+            }
+            [flag, dir, rest @ ..] if flag == "--media-dir" => {
+                media = Some(MediaDir::open(Path::new(dir)).context(ToolInputError)?);
+                args = rest;
+            }
+            _ => break,
+        }
+    }
     let input = mcpfs_vfs::tool_input(args).context(ToolInputError)?;
-    let (bytes, status) = match invoke(file, &input) {
+    let (bytes, status) = match invoke(file, &input, json || media.is_some()) {
         Ok(result) => result,
         Err(result) => (result.bytes, result_status(result.status)),
     };
-    match write_result(&bytes, pretty, status, io::stdout().lock()) {
+    let deliver = || {
+        if status == RESULT_JSON
+            && let Some(media) = media
+        {
+            let mut result = serde_json::from_slice(&bytes).context("invalid tool result")?;
+            media.extract(file, &mut result)?;
+            write_json(&result, pretty, io::stdout().lock())?;
+            return Ok(0);
+        }
+        write_result(&bytes, pretty, status, io::stdout().lock())
+    };
+    match deliver() {
         Ok(exit) => Ok(exit),
         Err(error) => {
             eprintln!("mcpfs: delivering tool result: {error:#}");
             Ok(if status == RESULT_NOT_SENT { 4 } else { 3 })
         }
     }
+}
+
+struct MediaDir {
+    directory: File,
+    path: PathBuf,
+}
+
+impl MediaDir {
+    fn open(path: &Path) -> Result<Self> {
+        let path = path
+            .canonicalize()
+            .context("--media-dir must be an existing directory")?;
+        ensure!(
+            path.to_str().is_some(),
+            "--media-dir must have a UTF-8 path"
+        );
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+            .context("--media-dir must be an existing directory")?;
+        Ok(Self { directory, path })
+    }
+
+    fn extract(&self, tool: &Path, result: &mut Value) -> Result<()> {
+        let blocks = result["content"]
+            .as_array_mut()
+            .context("invalid tool result content")?;
+        let mut stem = None;
+        let mut counter = 0u64;
+        for block in blocks {
+            if !matches!(block["type"].as_str(), Some("image" | "audio")) {
+                continue;
+            }
+            let data = block["data"].as_str().context("invalid media data")?;
+            let bytes = STANDARD
+                .decode(data)
+                .map_err(|_| anyhow::anyhow!("invalid media base64"))?;
+            let ext = match block["mimeType"].as_str() {
+                Some("image/png") => "png",
+                Some("image/jpeg") => "jpg",
+                Some("image/gif") => "gif",
+                Some("image/webp") => "webp",
+                Some("audio/wav") => "wav",
+                Some("audio/mpeg") => "mp3",
+                Some("audio/ogg") => "ogg",
+                Some("audio/flac") => "flac",
+                _ => "bin",
+            };
+            let stem = stem.get_or_insert_with(|| {
+                tool.file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("tool"))
+                    .as_encoded_bytes()
+                    .iter()
+                    .take(160)
+                    .map(|&byte| {
+                        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                            char::from(byte)
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+            });
+            let path = loop {
+                counter += 1;
+                let name = format!("{stem}-{counter}.{ext}");
+                match self.create(&name) {
+                    Ok(mut file) => {
+                        file.set_permissions(Permissions::from_mode(0o600))?;
+                        file.write_all(&bytes)?;
+                        break self.path.join(name);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error).context("creating media file"),
+                }
+            };
+            let fields = block.as_object_mut().unwrap();
+            fields.remove("data");
+            fields.insert(
+                "path".into(),
+                Value::String(path.into_os_string().into_string().unwrap()),
+            );
+        }
+        Ok(())
+    }
+
+    fn create(&self, name: &str) -> io::Result<File> {
+        let name = CString::new(name).unwrap();
+        // New files are opened relative to the validated directory, never a rebuilt path.
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_CLOEXEC | libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                0o600 as libc::mode_t,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh descriptor owned by this file.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn write_json(result: &Value, pretty: bool, mut out: impl Write) -> Result<()> {
+    if pretty {
+        serde_json::to_writer_pretty(&mut out, result)?;
+    } else {
+        serde_json::to_writer(&mut out, result)?;
+    }
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
 }
 
 fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write) -> Result<u8> {
@@ -428,12 +626,12 @@ fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write) ->
     };
     if pretty {
         let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
-        serde_json::to_writer_pretty(&mut out, &result)?;
+        write_json(&result, true, &mut out)?;
     } else {
         out.write_all(bytes)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
     }
-    out.write_all(b"\n")?;
-    out.flush()?;
     Ok(exit)
 }
 
