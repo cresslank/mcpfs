@@ -11,6 +11,10 @@ use tokio::task::JoinSet;
 use crate::tool::ScriptPaths;
 use crate::{mcp, tree};
 
+type StartedServer = (Option<String>, tree::Tree, ServerSession);
+type ServerSession = (String, mcp::Session);
+type CompletedServer = (String, Result<(), tokio::task::JoinError>);
+
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
 pub struct Server {
@@ -167,7 +171,7 @@ async fn start_server(
     mut cancelled: watch::Receiver<()>,
     scripts: &ScriptPaths,
     paths: tree::Paths,
-) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
+) -> Result<StartedServer, StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
     let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
     let service = tokio::select! {
@@ -202,7 +206,24 @@ async fn start_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((server.name, tree, service)),
+        Ok(tree) => {
+            let label = server
+                .name
+                .clone()
+                .or_else(|| {
+                    server
+                        .command
+                        .first()
+                        .map(|program| program.to_string_lossy().into_owned())
+                })
+                .or_else(|| {
+                    service
+                        .peer_info()
+                        .and_then(|info| info.server_info.as_ref().map(|info| info.name.clone()))
+                })
+                .unwrap_or_else(|| label.into());
+            Ok((server.name, tree, (label, service)))
+        }
         Err(error) => Err(StartupFailure {
             error,
             service: Some(Box::new(service)),
@@ -211,11 +232,48 @@ async fn start_server(
 }
 
 /// Keeps the MCP clients and their resource watchers alive for a mounted VFS.
-pub struct Sessions(pub(crate) Vec<mcp::Session>);
+pub struct Sessions {
+    cancellations: Vec<rmcp::service::RunningServiceCancellationToken>,
+    running: JoinSet<CompletedServer>,
+}
 
 impl Sessions {
+    pub(crate) fn new(services: Vec<ServerSession>) -> Self {
+        let mut cancellations = Vec::with_capacity(services.len());
+        let mut running = JoinSet::new();
+        for (label, service) in services {
+            cancellations.push(service.cancellation_token());
+            running.spawn(async move { (label, service.waiting().await.map(|_| ())) });
+        }
+        Self {
+            cancellations,
+            running,
+        }
+    }
+
+    /// Report the first session to end while the mount is still in use.
+    pub async fn ended(&mut self) -> Result<()> {
+        let (label, _) = self
+            .running
+            .join_next()
+            .await
+            .context("no MCP sessions")??;
+        bail!("MCP server {label:?} disconnected")
+    }
+
     pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0).await
+        let Self {
+            cancellations,
+            mut running,
+        } = self;
+        for cancellation in cancellations {
+            cancellation.cancel();
+        }
+        let mut stopped = Ok(());
+        while let Some(result) = running.join_next().await {
+            stopped = stopped.and(result.and_then(|(_, result)| result));
+        }
+        stopped.context("closing MCP sessions")
     }
 }
 
@@ -234,7 +292,7 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
     scripts: &ScriptPaths,
-) -> Result<(tree::Tree, Sessions)> {
+) -> Result<(tree::Tree, Vec<ServerSession>)> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
@@ -286,7 +344,7 @@ pub(crate) async fn start_servers(
         }
     }
     if let Some(error) = failure {
-        incomplete.extend(started.into_iter().map(|(_, (_, _, service))| service));
+        incomplete.extend(started.into_iter().map(|(_, (_, _, (_, service)))| service));
         let _ = stop_servers(incomplete).await;
         return Err(error);
     }
@@ -312,13 +370,13 @@ pub(crate) async fn start_servers(
     });
     match tree {
         Ok(tree) => {
-            for service in &services {
+            for (_, service) in &services {
                 mcp::watch_resources(service);
             }
-            Ok((tree, Sessions(services)))
+            Ok((tree, services))
         }
         Err(error) => {
-            let _ = stop_servers(services).await;
+            let _ = stop_servers(services.into_iter().map(|(_, service)| service).collect()).await;
             Err(error)
         }
     }

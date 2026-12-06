@@ -225,10 +225,10 @@ impl Vfs {
         };
         // Sessions keep the order of the servers they were started from.
         let timeouts: Vec<_> = servers.iter().map(Server::request_timeout).collect();
-        let (tree, sessions) = session::start_servers(servers, scripts).await?;
-        let backends = sessions
-            .0
+        let (tree, services) = session::start_servers(servers, scripts).await?;
+        let backends = services
             .iter()
+            .map(|(_, service)| service)
             .zip(timeouts)
             .map(|(service, request_timeout)| Backend {
                 client: service.peer().clone(),
@@ -244,7 +244,7 @@ impl Vfs {
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
-        Ok((Arc::new(vfs), sessions))
+        Ok((Arc::new(vfs), Sessions::new(services)))
     }
 
     fn node(&self, ino: u64) -> Result<&Node, FsError> {

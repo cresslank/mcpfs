@@ -31,7 +31,7 @@ For the QEMU demos, `MCPFS_QEMU_MEMORY` and `MCPFS_QEMU_CPU` override guest memo
 
 ## Mount with FUSE
 
-Run these commands from the repository root on Linux. For an unprivileged mount, the user needs access to `/dev/fuse` and the FUSE 3 `fusermount3` helper. The mounted tool scripts run `/bin/bash`, or when it does not exist, the absolute `bash` found on the mounting process's `PATH`.
+Run these commands from the repository root on Linux. For an unprivileged mount, the user needs access to `/dev/fuse` and the FUSE 3 `fusermount3` helper. At startup, mcpfs checks that its helper and chosen Bash interpreter are executable regular files. It prefers `/bin/bash`, then looks for an executable Bash at an absolute, shebang-safe path on the mounting process's `PATH`. The mount fails if neither is usable.
 
 ```bash
 mkdir -p /tmp/openai-docs
@@ -47,6 +47,8 @@ ls /tmp/openai-docs/tools
 /tmp/openai-docs/tools/search_openai_docs --pretty --query 'Responses API streaming' --limit=1
 fusermount3 -u -- /tmp/openai-docs
 ```
+
+Ctrl-C and SIGTERM unmount the filesystem before closing its MCP sessions, then exit successfully. If an MCP session ends unexpectedly, the daemon unmounts, reports which server disconnected, and exits with an error. A service manager can restart it to rebuild the catalog; mcpfs does not reconnect in place.
 
 This example uses the public documentation server. [OpenAI Docs MCP](https://developers.openai.com/learn/docs-mcp)
 

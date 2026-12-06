@@ -1,7 +1,7 @@
 mod help;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -37,11 +37,15 @@ const DEFAULT_BASH: &str = "/bin/bash";
 const SHEBANG_LIMIT: usize = 256;
 
 impl ScriptPaths {
-    /// Use /bin/bash, or when it does not exist, an absolute bash from `PATH`.
-    /// The result is fixed at mount time, so tools never depend on the caller's `PATH`.
-    pub fn local(helper: PathBuf) -> Self {
-        let bash = local_bash(Path::new(DEFAULT_BASH), std::env::var_os("PATH").as_deref());
-        Self { helper, bash }
+    /// Resolve executable local paths once, independently of the caller's `PATH`.
+    pub fn local(helper: PathBuf) -> Result<Self> {
+        ensure!(
+            helper.is_absolute() && executable_file(&helper),
+            "mcpfs helper is not an executable regular file: {}",
+            helper.display()
+        );
+        let bash = local_bash(Path::new(DEFAULT_BASH), std::env::var_os("PATH").as_deref())?;
+        Ok(Self { helper, bash })
     }
 
     /// Scripts for another system, such as a virtio-fs guest, run /bin/bash.
@@ -60,28 +64,41 @@ impl ScriptPaths {
     }
 }
 
-fn local_bash(default: &Path, search: Option<&std::ffi::OsStr>) -> PathBuf {
-    if default.exists() {
-        return default.into();
+fn local_bash(default: &Path, search: Option<&OsStr>) -> Result<PathBuf> {
+    if usable_interpreter(default) {
+        return Ok(default.into());
     }
     search
         .into_iter()
         .flat_map(std::env::split_paths)
         .map(|dir| dir.join("bash"))
         .find(|bash| usable_interpreter(bash))
-        .unwrap_or_else(|| default.into())
+        .with_context(|| {
+            format!(
+                "no executable Bash interpreter: {} is unusable and PATH has no usable absolute bash",
+                default.display()
+            )
+        })
 }
 
 fn usable_interpreter(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let bytes = path.as_os_str().as_encoded_bytes();
     // The kernel splits the shebang line at whitespace and does not unquote it.
     path.is_absolute()
         && 3 + bytes.len() <= SHEBANG_LIMIT
         && bytes.iter().all(u8::is_ascii_graphic)
-        && path
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        && executable_file(path)
+}
+
+fn executable_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file())
+        && CString::new(path.as_os_str().as_encoded_bytes()).is_ok_and(|path| {
+            // SAFETY: the path is a valid NUL-terminated string for the call.
+            let result = unsafe {
+                libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
+            };
+            result == 0
+        })
 }
 
 const HELP_LIMIT: usize = 64 * 1024;

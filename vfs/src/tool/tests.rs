@@ -515,16 +515,37 @@ fn local_bash_uses_an_absolute_shebang_safe_bash_from_path() {
     let search = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
 
     let all = search(&[Path::new("relative"), &plain, &spaced, &usable]);
-    assert_eq!(local_bash(&missing, Some(&all)), usable.join("bash"));
     assert_eq!(
-        local_bash(&plain.join("bash"), Some(&all)),
-        plain.join("bash")
+        local_bash(&missing, Some(&all)).unwrap(),
+        usable.join("bash")
     );
     assert_eq!(
-        local_bash(&missing, Some(&search(&[&plain, &spaced]))),
-        missing
+        local_bash(&plain.join("bash"), Some(&all)).unwrap(),
+        usable.join("bash")
     );
-    assert_eq!(local_bash(&missing, None), missing);
+    assert_eq!(
+        local_bash(&usable.join("bash"), None).unwrap(),
+        usable.join("bash")
+    );
+    for (default, search) in [
+        (&missing, None),
+        (&plain.join("bash"), Some(search(&[&plain, &spaced]))),
+    ] {
+        assert!(
+            local_bash(default, search.as_deref())
+                .unwrap_err()
+                .to_string()
+                .contains("no executable Bash interpreter")
+        );
+    }
+    for invalid in [missing, plain.join("bash"), usable] {
+        assert!(
+            ScriptPaths::local(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("mcpfs helper is not an executable regular file")
+        );
+    }
     std::fs::remove_dir_all(&root).unwrap();
 
     let paths = ScriptPaths {
