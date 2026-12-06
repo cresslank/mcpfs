@@ -1239,6 +1239,7 @@ mod tests {
                 args,
                 REQUEST_TIMEOUT,
                 None,
+                false,
             )
         };
         let count = || {
