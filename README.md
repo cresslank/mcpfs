@@ -27,6 +27,8 @@ To try mcpfs on a FUSE-capable host, run the single-server demo. It mounts the b
 | FUSE | [fuse-single](examples/fuse-single/README.md) | [fuse-multi](examples/fuse-multi/README.md) |
 | QEMU virtio-fs | [qemu-single](examples/qemu-single/README.md) | [qemu-multi](examples/qemu-multi/README.md) |
 
+For the QEMU demos, `MCPFS_QEMU_MEMORY` and `MCPFS_QEMU_CPU` override guest memory and CPU, defaulting to `1G` and `max`.
+
 ## Mount with FUSE
 
 Run these commands from the repository root on Linux. For an unprivileged mount, the user needs access to `/dev/fuse` and the FUSE 3 `fusermount3` helper. The mounted tool scripts run `/bin/bash`, or when it does not exist, the absolute `bash` found on the mounting process's `PATH`.
@@ -139,7 +141,7 @@ All servers in a mount share a 64 MiB catalog budget. Discovery estimates the si
 /tmp/mcp/search --resources --skills 'reference'
 ```
 
-`search` matches a case-insensitive literal substring against names and advertised descriptions. It prints one path relative to the mount root per match. Scope flags can be combined, and the default searches all three namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output.
+`search` matches a case-insensitive literal substring against names, advertised descriptions, and original resource URIs. It prints one path relative to the mount root per match. Scope flags can be combined, and the default searches all three namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output.
 
 ### Tool arguments
 

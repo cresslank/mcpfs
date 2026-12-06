@@ -53,7 +53,8 @@ run_qemu_demo() (
     local qemu=${MCPFS_DEMO_QEMU:-qemu-system-x86_64}
     local release=${MCPFS_DEMO_KERNEL_RELEASE:-$(uname -r)}
     local kernel=${MCPFS_DEMO_KERNEL:-/boot/vmlinuz-$release}
-    local dependency work guest socket pid='' attempt memory=1G
+    local dependency work guest socket pid='' attempt
+    local memory=${MCPFS_QEMU_MEMORY:-1G} cpu=${MCPFS_QEMU_CPU:-max}
     if [[ $(uname -sm) != 'Linux x86_64' ]]; then
         printf 'This demo uses an x86-64 Linux guest on an x86-64 Linux host\n' >&2
         return 1
@@ -111,7 +112,7 @@ run_qemu_demo() (
 
     timeout --foreground --kill-after=5s 120s "$qemu" \
         -nodefaults -display none -serial stdio -monitor none -nic none -no-reboot \
-        -machine q35,accel=tcg -cpu max -m "$memory" \
+        -machine q35,accel=tcg -cpu "$cpu" -m "$memory" \
         -object memory-backend-memfd,id=mem,size="$memory",share=on \
         -numa node,memdev=mem \
         -chardev socket,id=vfs,path="$socket" \
