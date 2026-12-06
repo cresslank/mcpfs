@@ -332,6 +332,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
+        if "--request-log" in sys.argv:
+            with open(sys.argv[sys.argv.index("--request-log") + 1], "a") as log:
+                print(method, file=log)
+        authorization = self.headers.get("Authorization", "")
+        if "--require-token-file" in sys.argv:
+            token_file = Path(sys.argv[sys.argv.index("--require-token-file") + 1])
+            if authorization != f"Bearer {token_file.read_text().strip()}":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", f'Bearer realm="{authorization}"')
+                self.end_headers()
+                return
         if (
             method not in {"server/discover", "initialize"}
             and self.headers.get("Mcp-Session-Id") != "fixture"
@@ -343,6 +354,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         params = req.get("params", {})
+        if (
+            "--reflect-http-error" in sys.argv
+            and method == "tools/call"
+            and params["arguments"].get("value") == "reflect-http-error"
+        ):
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(authorization.encode())
+            return
         if "--stall-post" in sys.argv and method == "tools/call" and params["name"] == "do_stuff":
             print("stalled", flush=True)
             threading.Event().wait(30)

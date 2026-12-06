@@ -29,6 +29,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
+use crate::credential::BearerToken;
 use crate::stdio::StdioTransport;
 use crate::tool::ScriptPaths;
 use crate::tree::{
@@ -291,10 +292,10 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
 pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
-    bearer_token: Option<&str>,
+    bearer_token: Option<BearerToken>,
     token_envs: &[String],
 ) -> Result<Session> {
-    let cache = Cache::default();
+    let mut cache = Cache::default();
     let mode = ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -321,13 +322,13 @@ pub(crate) async fn connect(
         "expected an http(s) endpoint or stdio://"
     );
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned());
-    if let Some(token) = bearer_token {
-        config = config.auth_header(token);
+    if let Some(BearerToken::Command(credentials)) = &bearer_token {
+        cache.credentials.replace(credentials.clone());
     }
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
+    let http = crate::http::BoundedHttpClient::new()?.with_bearer_token(bearer_token);
+    let transport = StreamableHttpClientTransport::with_client(http, config);
     let mut fault = cache.fault.subscribe();
     let service = timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??;
     let cancellation = service.cancellation_token();
@@ -944,6 +945,9 @@ pub(crate) async fn read(
     resource: &Resource,
     deadline: Duration,
 ) -> Result<Data> {
+    if let Some(credentials) = &cache.credentials {
+        credentials.prepare().await?;
+    }
     let fetched = FetchTime::now();
     // The mount owns the TTL and invalidation. Refilling from the SDK's separate
     // response cache would restart a TTL on bytes fetched before a write.
@@ -1021,9 +1025,24 @@ pub(crate) async fn call(
     name: &str,
     args: Map<String, Value>,
     deadline: Duration,
-    released: Option<oneshot::Receiver<()>>,
+    mut released: Option<oneshot::Receiver<()>>,
     full_result: bool,
 ) -> ToolOutput {
+    if let Some(credentials) = &cache.credentials {
+        let preparation = credentials.prepare();
+        let prepared = if let Some(released) = &mut released {
+            tokio::select! {
+                biased;
+                _ = released => return ToolOutput::diagnostic(ToolStatus::NotSent, "tool file released"),
+                prepared = preparation => prepared,
+            }
+        } else {
+            preparation.await
+        };
+        if let Err(error) = prepared {
+            return ToolOutput::diagnostic(ToolStatus::NotSent, error);
+        }
+    }
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
     let result = match request(client, cache, message, deadline, released).await {
@@ -1179,6 +1198,137 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn streamable_http_refreshes_credentials_without_replaying_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("expected");
+        let output = dir.path().join("credential.output");
+        let executable = dir.path().join("credential");
+        let log = dir.path().join("requests");
+        let write = |path: &std::path::Path, contents: &str| {
+            std::fs::write(path, contents).unwrap();
+        };
+        assert!(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s\n' '#!/bin/sh' 'exec /bin/cat "$0.output"' > "$1" && chmod 700 "$1""#, "sh"])
+                .arg(&executable)
+                .status()
+                .unwrap()
+                .success()
+        );
+        write(&token_file, "first-token");
+        write(&output, r#"{"token":"first-token","expires_in":30}"#);
+        let (_fixture, _lines, uri) = http_fixture(&[
+            "--require-token-file",
+            token_file.to_str().unwrap(),
+            "--request-log",
+            log.to_str().unwrap(),
+            "--reflect-http-error",
+        ])
+        .await;
+        let auth = BearerToken::Command(Arc::new(crate::credential::TokenCommand::new(
+            executable,
+            crate::policy::HelperEnv::new(std::iter::empty()),
+        )));
+        let service = connect(&uri, &[], Some(auth), &[]).await.unwrap();
+        let run = |args| {
+            call(
+                service.peer(),
+                service.service(),
+                "do_stuff",
+                args,
+                REQUEST_TIMEOUT,
+                None,
+            )
+        };
+        let count = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|method| *method == "tools/call")
+                .count()
+        };
+        assert_eq!(run(Map::new()).await.status, ToolStatus::Json);
+
+        write(&token_file, "second-token");
+        write(&output, "second-token\n");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        assert_eq!(run(Map::new()).await.status, ToolStatus::Json);
+
+        write(&token_file, "third-token");
+        write(&output, "third-token\n");
+        let before = count();
+        let rejected = run(Map::new()).await;
+        assert_eq!(rejected.status, ToolStatus::Unknown);
+        let diagnostic = String::from_utf8(rejected.bytes).unwrap();
+        assert!(
+            diagnostic.contains("401") && !diagnostic.contains("second-token"),
+            "{diagnostic}"
+        );
+        assert_eq!(count(), before + 1);
+
+        // A request already in rmcp's queue cannot start or wait on a helper.
+        let raw = ClientRequest::CallToolRequest(CallToolRequest::new(
+            CallToolRequestParams::new("do_stuff").with_arguments(Map::new()),
+        ));
+        assert!(service.peer().send_request(raw).await.is_err());
+        assert_eq!(count(), before + 1);
+        assert_eq!(run(Map::new()).await.status, ToolStatus::Json);
+
+        let error = run(Map::from_iter([(
+            "value".into(),
+            json!("reflect-http-error"),
+        )]))
+        .await;
+        assert_eq!(error.status, ToolStatus::Unknown);
+        let diagnostic = String::from_utf8(error.bytes).unwrap();
+        assert!(
+            diagnostic.contains("502") && !diagnostic.contains("third-token"),
+            "{diagnostic}"
+        );
+
+        write(&token_file, "fourth-token");
+        assert_eq!(run(Map::new()).await.status, ToolStatus::Unknown);
+        let before = count();
+        for malformed in [
+            "",
+            "fourth-token ",
+            &"x".repeat(64 * 1024 + 1),
+            r#"{"token":"fourth-token","expires_in":18446744073709551615}"#,
+            r#"{"token":"fourth-token","expires_in":1e999}"#,
+        ] {
+            write(&output, malformed);
+            let rejected = run(Map::new()).await;
+            assert_eq!(rejected.status, ToolStatus::NotSent);
+            let reply: Value = serde_json::from_slice(&rejected.bytes).unwrap();
+            assert_eq!(
+                reply["error"],
+                json!({"message": "bearer credential unavailable", "outcome": "not_sent"})
+            );
+            assert_eq!(count(), before);
+        }
+        let before = std::fs::read(&log).unwrap();
+        let resource = Resource {
+            uri: "foo://a/b/c".into(),
+            digest: None,
+            expected_size: None,
+        };
+        let error = read(
+            service.peer(),
+            service.service(),
+            &resource,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "bearer credential unavailable");
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        write(&output, "fourth-token\n");
+        assert_eq!(run(Map::new()).await.status, ToolStatus::Json);
+        service.cancel().await.unwrap();
+    }
     #[tokio::test]
     async fn catalog_accepts_skills_extension_without_settings() {
         // The skills extension allows an empty settings object; directoryRead defaults to false.

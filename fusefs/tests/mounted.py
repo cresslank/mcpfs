@@ -532,7 +532,7 @@ def check_merged_catalog(root):
 
 
 @contextlib.contextmanager
-def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exit=0):
+def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exit=0, argv=None, env=None):
     path.mkdir(exist_ok=True)
     command = [sys.argv[1], "mount"]
     if named_servers:
@@ -553,7 +553,7 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exi
             )
     else:
         command.extend(["stdio://", path, *mount_args, "--", *sys.argv[2:], *server_args])
-    proc = subprocess.Popen(command, stderr=subprocess.PIPE if expect_exit else None)
+    proc = subprocess.Popen(argv or command, stderr=subprocess.PIPE if expect_exit else None, env=env)
     try:
         deadline = time.monotonic() + 30
         while not os.path.ismount(path):
@@ -658,6 +658,53 @@ def check_policy(tmp):
         assert resource.read_text() == "2"
 
 
+def check_invalid_legacy_token(tmp):
+    mountpoint = tmp / "invalid-token"
+    mountpoint.mkdir()
+    for token in [b"", b"\xff", b"invalid secret"]:
+        proc = subprocess.run(
+            [sys.argv[1], "mount", "http://127.0.0.1:0/mcp", mountpoint],
+            env=os.environb | {b"MCPFS_BEARER_TOKEN": token},
+            capture_output=True,
+            timeout=10,
+        )
+        assert proc.returncode == 1
+        assert b'missing or invalid bearer token in "MCPFS_BEARER_TOKEN"' in proc.stderr
+        assert b"invalid secret" not in proc.stderr
+        assert not os.path.ismount(mountpoint)
+
+
+def check_credential_environment(tmp):
+    token = tmp / "fixture-token"
+    token.write_text("fixture-auth")
+    program = tmp / "credential"
+    program.write_text(
+        "#!/bin/sh\n"
+        'test "$#" = 0 && test -z "${TZ+x}${MCPFS_BEARER_TOKEN+x}" || exit 1\n'
+        "if IFS= read -r line; then exit 1; fi\n"
+        "printf 'fixture-auth\\n'\n"
+    )
+    program.chmod(0o700)
+    mountpoint = tmp / "credential-mount"
+    with subprocess.Popen(
+        [*sys.argv[2:], "--http", "--require-token-file", token], stdout=subprocess.PIPE
+    ) as fixture:
+        try:
+            assert select.select([fixture.stdout], [], [], 10)[0], "HTTP fixture did not start"
+            uri = f"http://127.0.0.1:{int(fixture.stdout.readline())}/mcp"
+            args = [
+                sys.argv[1], "mount", mountpoint,
+                "--server", "dynamic", uri, "--bearer-token-command", program,
+                "--server", "fixed", uri, "--bearer-token-env", "TZ",
+            ]
+            env = dict(os.environ, TZ="fixture-auth", MCPFS_BEARER_TOKEN="unrelated-secret")
+            with mounted(mountpoint, argv=args, env=env) as (root, _):
+                assert invoke(root / "dynamic/tools/lookup", {}) == {}
+                assert invoke(root / "fixed/tools/lookup", {}) == {}
+        finally:
+            fixture.terminate()
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         call_log = Path(tmp) / "calls"
@@ -695,6 +742,8 @@ def main():
         check_lifecycle(Path(tmp) / "lifecycle")
         check_call_outcomes(Path(tmp))
         check_policy(Path(tmp))
+        check_invalid_legacy_token(Path(tmp))
+        check_credential_environment(Path(tmp))
 
 
 if __name__ == "__main__":
