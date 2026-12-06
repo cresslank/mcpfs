@@ -6,6 +6,7 @@ import errno
 import fcntl
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -602,6 +603,61 @@ def check_lifecycle(root):
         ]
 
 
+def check_policy(tmp):
+    program = tmp / "policy"
+    log = tmp / "policy-calls"
+    program.write_text("#!/bin/sh\nexit 0\n")
+    program.chmod(0o700)
+    with mounted(tmp / "policy-mount", ("--policy-command", program), ("--call-log", log)) as (
+        root,
+        _,
+    ):
+        resource = root / "resources/cache/fixture/shared"
+        assert resource.read_text() == "1"
+        tool = root / "tools/do_stuff"
+        timeout_script = 'cat >/dev/null; echo $$ >"$0.pid"; exec /bin/sleep 30'
+        for body, arguments in [
+            (None, {}),
+            ("cat >/dev/null; echo policy-secret; echo policy-secret >&2; exit 1", {}),
+            ("cat >/dev/null; kill -TERM $$", {}),
+            (timeout_script, {}),
+            ("exit 0", {}),
+            ("exit 0", {"value": "x" * 131072}),
+        ]:
+            if body is None:
+                program.unlink()
+            else:
+                program.write_text("#!/bin/sh\n" + body + "\n")
+                program.chmod(0o700)
+            reply = invoke(tool, arguments, expected=4)
+            assert reply == {"error": {"message": "tool call denied by policy", "outcome": "not_sent"}}
+            assert not log.exists()
+            assert resource.read_text() == "1"
+            if body == timeout_script:
+                pid = int(program.with_suffix(".pid").read_text())
+                with contextlib.suppress(ProcessLookupError):
+                    fd = os.pidfd_open(pid)
+                    try:
+                        if not select.select([fd], [], [], 2)[0]:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                            raise AssertionError("timed-out policy child is still running")
+                    finally:
+                        os.close(fd)
+
+        program.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "document = json.load(sys.stdin)\n"
+            "sys.exit(not (len(sys.argv) == 1 and document == {"
+            "'version': 1, 'server': None, 'tool': 'lookup', "
+            "'arguments': {'foo': 123}}))\n"
+        )
+        invoke(tool, {"foo": 123}, expected=4)
+        assert invoke(root / "tools/lookup", {"foo": 123}) == {"foo": 123}
+        assert log.read_text().splitlines() == ["lookup"]
+        assert resource.read_text() == "2"
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         call_log = Path(tmp) / "calls"
@@ -638,6 +694,7 @@ def main():
             check_merged_catalog(root)
         check_lifecycle(Path(tmp) / "lifecycle")
         check_call_outcomes(Path(tmp))
+        check_policy(Path(tmp))
 
 
 if __name__ == "__main__":

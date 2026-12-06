@@ -12,10 +12,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--request-timeout SECONDS] [--allow-tool PATTERN]... [--deny-tool PATTERN]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--request-timeout SECONDS] [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--policy-command PATH] [-- PROGRAM ARG...]
+mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--policy-command PATH] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
 Tool filters match original tool names; * is the only wildcard and deny takes precedence.
+--policy-command PATH runs an executable with the call as JSON on stdin; only exit 0 allows it.
 In a named mount, --command consumes arguments up to the next --server.";
 
 fn mount(args: &[OsString]) -> Result<bool> {

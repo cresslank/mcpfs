@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::policy::{self, HelperEnv, Policy};
 use crate::tool::ScriptPaths;
 use crate::{mcp, tree};
 
@@ -23,6 +24,7 @@ pub struct Server {
     resources: Vec<String>,
     allow_tools: Vec<String>,
     deny_tools: Vec<String>,
+    policy_command: Option<PathBuf>,
     token_env: Option<String>,
     request_timeout: Option<Duration>,
     command: Vec<OsString>,
@@ -38,6 +40,7 @@ impl Server {
             resources: Vec::new(),
             allow_tools: Vec::new(),
             deny_tools: Vec::new(),
+            policy_command: None,
             token_env: None,
             request_timeout: None,
             command: Vec::new(),
@@ -57,6 +60,11 @@ impl Server {
                         &mut server.deny_tools
                     };
                     patterns.push(pattern.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--policy-command" => {
+                    ensure!(server.policy_command.is_none(), "duplicate --policy-command");
+                    server.policy_command = Some(policy::executable(value, "--policy-command")?);
                     options = tail;
                 }
                 [flag, value, tail @ ..]
@@ -134,6 +142,21 @@ impl Server {
             Ok(None)
         }
     }
+}
+
+pub(crate) fn tool_policies(servers: &[Server]) -> impl Iterator<Item = Option<Policy>> {
+    let mut env = None;
+    servers.iter().map(move |server| {
+        let path = server.policy_command.clone()?;
+        let env = env.get_or_insert_with(|| {
+            HelperEnv::new(servers.iter().filter_map(|server| server.token_env.as_deref()))
+        });
+        Some(Policy {
+            path,
+            server: server.name.clone(),
+            env: env.clone(),
+        })
+    })
 }
 
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {

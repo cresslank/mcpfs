@@ -26,6 +26,7 @@ const USAGE: &str = "Usage:
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. Repeat --allow-tool PATTERN or --deny-tool PATTERN per server to
 filter original tool names. * is the only wildcard and deny takes precedence.
+--policy-command PATH checks each tool call using an absolute executable path.
 PATH is the absolute path to the mcpfs helper inside the guest.
 UID and GID default to the daemon's effective user and group IDs.";
 

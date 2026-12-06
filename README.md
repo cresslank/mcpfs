@@ -64,6 +64,14 @@ For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting pro
 
 Use repeatable `--allow-tool PATTERN` and `--deny-tool PATTERN` options to control which tools a server exposes. Patterns match the original tool names, before filesystem encoding. `*` matches any run of characters, including none; every other character is literal. Quote wildcard patterns to keep the shell from expanding them. With an allow list, only matching tools are exposed. Deny matches always win. Each pattern must match at least one advertised tool or the mount fails. The daemon reports how many tools it hid per server. Hidden tools have no file, merged alias, or search result.
 
+Use `--policy-command PATH` to check each call to an exposed tool before mcpfs sends it. Give one absolute path to an executable; wrap any extra arguments in a script. The program receives no arguments and reads one JSON document from stdin, for example:
+
+```json
+{"version":1,"server":"docs","tool":"search","arguments":{"query":"streaming"}}
+```
+
+`server` is `null` in a single-server mount. To allow the call, read the full document and exit `0`. A program that cannot start, exits unsuccessfully, does not receive the full document, or runs for more than five seconds denies the call. mcpfs kills a timed-out program and discards its stdout and stderr. A denial sends nothing, leaves cached resources intact, and exits `4` with `outcome: "not_sent"`. The program inherits only `PATH`, `HOME`, `LANG`, and `TZ` when set, excluding any variable configured as a bearer token.
+
 ### Recommendation
 
 Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN` or a named server's `--bearer-token-env` option. With `http://`, mcpfs sends the token in the clear.
@@ -77,7 +85,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR`, `--request-timeout SECONDS`, `--allow-tool PATTERN`, and `--deny-tool PATTERN` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR`, `--request-timeout SECONDS`, `--allow-tool PATTERN`, `--deny-tool PATTERN`, and `--policy-command PATH` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
