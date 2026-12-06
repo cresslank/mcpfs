@@ -1,8 +1,10 @@
 mod cache;
 mod catalog_budget;
 mod catalog_result;
+mod credential;
 mod http;
 mod mcp;
+mod policy;
 mod search;
 mod session;
 mod stdio;
@@ -208,6 +210,7 @@ struct Backend {
     client: mcp::Client,
     cache: Cache,
     request_timeout: Duration,
+    policy: Option<policy::Policy>,
 }
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
@@ -242,15 +245,18 @@ impl Vfs {
         };
         // Sessions keep the order of the servers they were started from.
         let timeouts: Vec<_> = servers.iter().map(Server::request_timeout).collect();
+        let policies: Vec<_> = session::tool_policies(&servers).collect();
         let (tree, services) = session::start_servers(servers, scripts).await?;
         let backends = services
             .iter()
             .map(|(_, service)| service)
             .zip(timeouts)
-            .map(|(service, request_timeout)| Backend {
+            .zip(policies)
+            .map(|((service, request_timeout), policy)| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
                 request_timeout,
+                policy,
             })
             .collect();
         let vfs = Self {
@@ -511,7 +517,7 @@ impl Vfs {
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
-        released: oneshot::Receiver<()>,
+        mut released: oneshot::Receiver<()>,
         full_result: bool,
     ) -> Result<ToolOutput, FsError> {
         self.validate_tool(ino, fh)?;
@@ -520,6 +526,19 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
+        if let Some(policy) = &backend.policy {
+            let allowed = tokio::select! {
+                biased;
+                _ = &mut released => false,
+                allowed = policy.allows(&tool.name, &arguments) => allowed,
+            };
+            if !allowed {
+                return Ok(ToolOutput::diagnostic(
+                    ToolStatus::NotSent,
+                    "tool call denied by policy",
+                ));
+            }
+        }
         let result = mcp::call(
             &backend.client,
             &backend.cache,

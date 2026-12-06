@@ -6,6 +6,7 @@ import errno
 import fcntl
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -531,7 +532,7 @@ def check_merged_catalog(root):
 
 
 @contextlib.contextmanager
-def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exit=0):
+def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exit=0, argv=None, env=None):
     path.mkdir(exist_ok=True)
     command = [sys.argv[1], "mount"]
     if named_servers:
@@ -552,7 +553,7 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exi
             )
     else:
         command.extend(["stdio://", path, *mount_args, "--", *sys.argv[2:], *server_args])
-    proc = subprocess.Popen(command, stderr=subprocess.PIPE if expect_exit else None)
+    proc = subprocess.Popen(argv or command, stderr=subprocess.PIPE if expect_exit else None, env=env)
     try:
         deadline = time.monotonic() + 30
         while not os.path.ismount(path):
@@ -602,6 +603,117 @@ def check_lifecycle(root):
         ]
 
 
+def check_policy(tmp):
+    program = tmp / "policy"
+    log = tmp / "policy-calls"
+    program.write_text("#!/bin/sh\nexit 0\n")
+    program.chmod(0o700)
+    with mounted(tmp / "policy-mount", ("--policy-command", program), ("--call-log", log)) as (
+        root,
+        _,
+    ):
+        resource = root / "resources/cache/fixture/shared"
+        assert resource.read_text() == "1"
+        tool = root / "tools/do_stuff"
+        timeout_script = (
+            'cat >/dev/null; echo $$ >"$0.pid"; '
+            '/bin/sleep 30 & echo $! >"$0.sleeper"; wait "$!"'
+        )
+        early_exit = '(/bin/sleep 30; cat >/dev/null) & echo $! >"$0.sleeper"; exit 0'
+        for body, arguments in [
+            (None, {}),
+            ("cat >/dev/null; echo policy-secret; echo policy-secret >&2; exit 1", {}),
+            ("cat >/dev/null; kill -TERM $$", {}),
+            (timeout_script, {}),
+            (early_exit, {}),
+            ("exit 0", {}),
+            ("exit 0", {"value": "x" * 131072}),
+        ]:
+            if body is None:
+                program.unlink()
+            else:
+                program.write_text("#!/bin/sh\n" + body + "\n")
+                program.chmod(0o700)
+            reply = invoke(tool, arguments, expected=4)
+            assert reply == {"error": {"message": "tool call denied by policy", "outcome": "not_sent"}}
+            assert not log.exists()
+            assert resource.read_text() == "1"
+            suffixes = {
+                early_exit: (".sleeper",),
+                timeout_script: (".pid", ".sleeper"),
+            }
+            for suffix in suffixes.get(body, ()):
+                pid = int(program.with_suffix(suffix).read_text())
+                with contextlib.suppress(ProcessLookupError):
+                    fd = os.pidfd_open(pid)
+                    try:
+                        if not select.select([fd], [], [], 2)[0]:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                            raise AssertionError("policy process survived group cleanup")
+                    finally:
+                        os.close(fd)
+
+        program.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "document = json.load(sys.stdin)\n"
+            "sys.exit(not (len(sys.argv) == 1 and document == {"
+            "'version': 1, 'server': None, 'tool': 'lookup', "
+            "'arguments': {'foo': 123}}))\n"
+        )
+        invoke(tool, {"foo": 123}, expected=4)
+        assert invoke(root / "tools/lookup", {"foo": 123}) == {"foo": 123}
+        assert log.read_text().splitlines() == ["lookup"]
+        assert resource.read_text() == "2"
+
+
+def check_invalid_legacy_token(tmp):
+    mountpoint = tmp / "invalid-token"
+    mountpoint.mkdir()
+    for token in [b"", b"\xff", b"invalid secret"]:
+        proc = subprocess.run(
+            [sys.argv[1], "mount", "http://127.0.0.1:0/mcp", mountpoint],
+            env=os.environb | {b"MCPFS_BEARER_TOKEN": token},
+            capture_output=True,
+            timeout=10,
+        )
+        assert proc.returncode == 1
+        assert b'missing or invalid bearer token in "MCPFS_BEARER_TOKEN"' in proc.stderr
+        assert b"invalid secret" not in proc.stderr
+        assert not os.path.ismount(mountpoint)
+
+
+def check_credential_environment(tmp):
+    token = tmp / "fixture-token"
+    token.write_text("fixture-auth")
+    program = tmp / "credential"
+    program.write_text(
+        "#!/bin/sh\n"
+        'test "$#" = 0 && test -z "${TZ+x}${MCPFS_BEARER_TOKEN+x}" || exit 1\n'
+        "if IFS= read -r line; then exit 1; fi\n"
+        "printf 'fixture-auth\\n'\n"
+    )
+    program.chmod(0o700)
+    mountpoint = tmp / "credential-mount"
+    with subprocess.Popen(
+        [*sys.argv[2:], "--http", "--require-token-file", token], stdout=subprocess.PIPE
+    ) as fixture:
+        try:
+            assert select.select([fixture.stdout], [], [], 10)[0], "HTTP fixture did not start"
+            uri = f"http://127.0.0.1:{int(fixture.stdout.readline())}/mcp"
+            args = [
+                sys.argv[1], "mount", mountpoint,
+                "--server", "dynamic", uri, "--bearer-token-command", program,
+                "--server", "fixed", uri, "--bearer-token-env", "TZ",
+            ]
+            env = dict(os.environ, TZ="fixture-auth", MCPFS_BEARER_TOKEN="unrelated-secret")
+            with mounted(mountpoint, argv=args, env=env) as (root, _):
+                assert invoke(root / "dynamic/tools/lookup", {}) == {}
+                assert invoke(root / "fixed/tools/lookup", {}) == {}
+        finally:
+            fixture.terminate()
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         call_log = Path(tmp) / "calls"
@@ -638,6 +750,9 @@ def main():
             check_merged_catalog(root)
         check_lifecycle(Path(tmp) / "lifecycle")
         check_call_outcomes(Path(tmp))
+        check_policy(Path(tmp))
+        check_invalid_legacy_token(Path(tmp))
+        check_credential_environment(Path(tmp))
 
 
 if __name__ == "__main__":

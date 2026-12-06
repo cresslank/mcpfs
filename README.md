@@ -60,13 +60,31 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | Tool calls and resource reads that need more than five seconds | `https://host.example/mcp /tmp/mcp --request-timeout 60` |
 | Expose only tools starting with `search_` | `https://host.example/mcp /tmp/mcp --allow-tool 'search_*'` |
 
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
+For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for a fixed HTTP bearer token. If set, it must be nonempty and contain only printable ASCII characters without spaces; an invalid value prevents the mount. Remount after replacing the token. Stdio launches the supplied argv directly and does not use HTTP bearer tokens.
 
 Use repeatable `--allow-tool PATTERN` and `--deny-tool PATTERN` options to control which tools a server exposes. Patterns match the original tool names, before filesystem encoding. `*` matches any run of characters, including none; every other character is literal. Quote wildcard patterns to keep the shell from expanding them. With an allow list, only matching tools are exposed. Deny matches always win. Each pattern must match at least one advertised tool or the mount fails. The daemon reports how many tools it hid per server. Hidden tools have no file, merged alias, or search result.
 
-### Recommendation
+Use `--policy-command PATH` to check each call to an exposed tool before mcpfs sends it. Give one absolute path to an executable; wrap any extra arguments in a script. The program receives no arguments and reads one JSON document from stdin, for example:
 
-Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN` or a named server's `--bearer-token-env` option. With `http://`, mcpfs sends the token in the clear.
+```json
+{"version":1,"server":"docs","tool":"search","arguments":{"query":"streaming"}}
+```
+
+`server` is `null` in a single-server mount. Use a trusted program: it must read the entire document itself and exit only after making its decision. Its own exit `0` allows the call. mcpfs kills the program's process group when it exits, times out, or is cancelled, and refuses any call whose input remains unread. It cannot tell which process read bytes before the program exited. Spawn failure, an unsuccessful exit, incomplete input delivery, or a five-second timeout denies the call. mcpfs discards the program's stdout and stderr. A denial sends nothing, leaves cached resources intact, and exits `4` with `outcome: "not_sent"`. The program inherits only `PATH`, `HOME`, `LANG`, and `TZ` when set, excluding any variable configured as a bearer token.
+
+The policy and credential program options require Linux 5.3 or later.
+
+### HTTP authentication
+
+For a rotating token, use `--bearer-token-command PATH` on an HTTP server instead of `MCPFS_BEARER_TOKEN` or `--bearer-token-env`. Give one absolute path to an executable. It takes no arguments, gets no stdin, and inherits only `PATH`, `HOME`, `LANG`, and `TZ` when set, excluding any variable configured as a bearer token. Its stderr is discarded.
+
+Print either a bare token (cached for one minute) or `{"token":"…","expires_in":SECONDS}` with a positive number of seconds no greater than one year. mcpfs caches the JSON token for at most one hour and refreshes a little before the cache expires. If the program takes more than ten seconds, fails, or prints invalid or more than 64 KiB of output, mcpfs does not send the request. A tool call that cannot obtain credentials exits `4` with `outcome: "not_sent"`.
+
+mcpfs kills the credential program's process group on exit, timeout, or cancellation. A queued tool call or resource read cannot start the program, including when its event stream resumes.
+
+An HTTP 401 discards the rejected cached token. mcpfs never replays the failed request; the next request obtains a fresh token. A tool call that received a 401 exits `3` with `outcome: "unknown"`.
+
+Use an `https://` endpoint whenever you supply a bearer token. With `http://`, mcpfs sends the token in the clear.
 
 ### Mount multiple servers
 
@@ -77,7 +95,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR`, `--request-timeout SECONDS`, `--allow-tool PATTERN`, and `--deny-tool PATTERN` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR` or `--bearer-token-command PATH`, `--request-timeout SECONDS`, `--allow-tool PATTERN`, `--deny-tool PATTERN`, and `--policy-command PATH` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, each HTTP server's bearer credentials must be configured explicitly.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 

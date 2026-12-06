@@ -90,7 +90,7 @@ fn usable_interpreter(path: &Path) -> bool {
         && executable_file(path)
 }
 
-fn executable_file(path: &Path) -> bool {
+pub(crate) fn executable_file(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file())
         && CString::new(path.as_os_str().as_encoded_bytes()).is_ok_and(|path| {
             // SAFETY: the path is a valid NUL-terminated string for the call.

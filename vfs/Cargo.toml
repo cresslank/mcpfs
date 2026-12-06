@@ -14,8 +14,13 @@ libc.workspace = true
 percent-encoding = "2"
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream"] }
 rmcp = { workspace = true, features = ["client", "reqwest-native-tls", "transport-streamable-http-client-reqwest", "transport-async-rw"] }
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 sse-stream = "0.2.6"
 tokio.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

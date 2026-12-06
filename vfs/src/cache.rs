@@ -131,6 +131,7 @@ pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     interests: Arc<OnceLock<watch::Sender<VecDeque<Arc<str>>>>>,
     pub(crate) fault: Arc<watch::Sender<Option<TransportFault>>>,
+    pub(crate) credentials: Option<Arc<crate::credential::TokenCommand>>,
 }
 
 impl Cache {

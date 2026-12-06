@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +8,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::credential::{BearerToken, TokenCommand, valid_token};
+use crate::policy::{self, HelperEnv, Policy};
 use crate::tool::ScriptPaths;
 use crate::{mcp, tree};
 
@@ -23,7 +25,9 @@ pub struct Server {
     resources: Vec<String>,
     allow_tools: Vec<String>,
     deny_tools: Vec<String>,
+    policy_command: Option<PathBuf>,
     token_env: Option<String>,
+    token_command: Option<PathBuf>,
     request_timeout: Option<Duration>,
     command: Vec<OsString>,
 }
@@ -38,7 +42,9 @@ impl Server {
             resources: Vec::new(),
             allow_tools: Vec::new(),
             deny_tools: Vec::new(),
+            policy_command: None,
             token_env: None,
+            token_command: None,
             request_timeout: None,
             command: Vec::new(),
         };
@@ -59,6 +65,14 @@ impl Server {
                     patterns.push(pattern.into());
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--policy-command" => {
+                    ensure!(
+                        server.policy_command.is_none(),
+                        "duplicate --policy-command"
+                    );
+                    server.policy_command = Some(policy::executable(value, "--policy-command")?);
+                    options = tail;
+                }
                 [flag, value, tail @ ..]
                     if flag == "--bearer-token-env" && server.name.is_some() =>
                 {
@@ -75,6 +89,19 @@ impl Server {
                         "invalid bearer token environment variable name"
                     );
                     server.token_env = Some(env.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--bearer-token-command" => {
+                    ensure!(
+                        server.uri != "stdio://",
+                        "--bearer-token-command is only valid for HTTP servers"
+                    );
+                    ensure!(
+                        server.token_command.is_none(),
+                        "duplicate --bearer-token-command"
+                    );
+                    server.token_command =
+                        Some(policy::executable(value, "--bearer-token-command")?);
                     options = tail;
                 }
                 [flag, value, tail @ ..] if flag == "--request-timeout" => {
@@ -101,6 +128,10 @@ impl Server {
                 _ => bail!("expected MCP server options"),
             }
         }
+        ensure!(
+            server.token_env.is_none() || server.token_command.is_none(),
+            "use either --bearer-token-env or --bearer-token-command, not both"
+        );
         if server.uri == "stdio://" {
             ensure!(
                 !server.command.is_empty(),
@@ -120,20 +151,42 @@ impl Server {
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
-        if let Some(env) = &self.token_env {
-            let token =
-                std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
-            ensure!(
-                !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
-                "invalid bearer token in {env}"
-            );
-            Ok(Some(token))
-        } else if self.name.is_none() && self.uri != "stdio://" {
-            Ok(std::env::var(LEGACY_TOKEN_ENV).ok())
-        } else {
-            Ok(None)
+        let env = match self.token_env.as_deref() {
+            Some(env) => env,
+            None if self.name.is_none() && self.uri != "stdio://" => LEGACY_TOKEN_ENV,
+            None => return Ok(None),
+        };
+        match std::env::var(env) {
+            Err(std::env::VarError::NotPresent) if self.token_env.is_none() => Ok(None),
+            Ok(token) if valid_token(&token) => {
+                ensure!(
+                    self.token_command.is_none(),
+                    "use either {env} or --bearer-token-command, not both"
+                );
+                Ok(Some(token))
+            }
+            _ => bail!("missing or invalid bearer token in {env:?}"),
         }
     }
+}
+
+pub(crate) fn tool_policies(servers: &[Server]) -> impl Iterator<Item = Option<Policy>> {
+    let mut env = None;
+    servers.iter().map(move |server| {
+        let path = server.policy_command.clone()?;
+        let env = env.get_or_insert_with(|| {
+            HelperEnv::new(
+                servers
+                    .iter()
+                    .filter_map(|server| server.token_env.as_deref()),
+            )
+        });
+        Some(Policy {
+            path,
+            server: server.name.clone(),
+            env: env.clone(),
+        })
+    })
 }
 
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
@@ -165,7 +218,7 @@ struct StartupFailure {
 }
 
 async fn start_server(
-    server: Server,
+    mut server: Server,
     token: Option<String>,
     token_envs: &[String],
     mut cancelled: watch::Receiver<()>,
@@ -173,7 +226,13 @@ async fn start_server(
     paths: tree::Paths,
 ) -> Result<StartedServer, StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let auth = if let Some(path) = server.token_command.take() {
+        let env = HelperEnv::new(token_envs.iter().map(String::as_str));
+        Some(BearerToken::Command(Arc::new(TokenCommand::new(path, env))))
+    } else {
+        token.map(|token| BearerToken::Static(token.into()))
+    };
+    let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),

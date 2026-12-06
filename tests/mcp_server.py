@@ -304,11 +304,16 @@ class Handler(BaseHTTPRequestHandler):
 
     replay: ClassVar[dict[str, bytes]] = {}
     replay_lock = threading.Lock()
+    current_authorization = ""
+    previous_authorization = ""
 
     def log_message(self, *args):
         """Keep expected requests out of the test output."""
 
     def do_GET(self):
+        if self.headers.get("Last-Event-ID") is not None and "--request-log" in sys.argv:
+            with open(sys.argv[sys.argv.index("--request-log") + 1], "a") as log:
+                print("GET resume", file=log)
         if self.path == "/mcp" and self.headers.get("Mcp-Session-Id") == "fixture":
             with self.replay_lock:
                 reply = self.replay.pop(self.headers.get("Last-Event-ID"), None)
@@ -332,6 +337,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
+        if "--request-log" in sys.argv:
+            with open(sys.argv[sys.argv.index("--request-log") + 1], "a") as log:
+                print(method, file=log)
+        authorization = self.headers.get("Authorization", "")
+        if "--require-token-file" in sys.argv:
+            token_file = Path(sys.argv[sys.argv.index("--require-token-file") + 1])
+            if authorization != f"Bearer {token_file.read_text().strip()}":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", f'Bearer realm="{authorization}"')
+                self.end_headers()
+                return
         if (
             method not in {"server/discover", "initialize"}
             and self.headers.get("Mcp-Session-Id") != "fixture"
@@ -343,6 +359,22 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         params = req.get("params", {})
+        variant = None
+        if "--reflect-http-error" in sys.argv and method == "tools/call":
+            variant = params.get("arguments", {}).get("value")
+            if not isinstance(variant, str):
+                variant = None
+            with self.replay_lock:
+                if authorization != Handler.current_authorization:
+                    Handler.previous_authorization = Handler.current_authorization
+                    Handler.current_authorization = authorization
+                previous_authorization = Handler.previous_authorization
+        if variant == "reflect-http-error":
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(authorization.encode())
+            return
         if "--stall-post" in sys.argv and method == "tools/call" and params["name"] == "do_stuff":
             print("stalled", flush=True)
             threading.Event().wait(30)
@@ -350,6 +382,19 @@ class Handler(BaseHTTPRequestHandler):
         reply = {"jsonrpc": "2.0", "id": req["id"]}
         if method == "server/discover":
             reply["error"] = {"code": -32601, "message": "use initialize"}
+        elif variant in {
+            "reflect-rpc-error-json",
+            "reflect-rpc-error-sse",
+            "reflect-rpc-error-resume",
+            "reflect-rpc-error-rotation",
+        }:
+            reply["error"] = {
+                "code": -32042,
+                "message": f"reflected {authorization}",
+                "data": {"nested": [{f"key {authorization}": [authorization, 42]}], "keep": True},
+            }
+            if variant == "reflect-rpc-error-rotation":
+                reply["error"]["data"]["previous"] = previous_authorization
         elif method == "tools/call" and params["name"] == "rpc_error":
             reply["error"] = rpc_tool_error()
         else:
@@ -358,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         if method == "initialize":
             self.send_header("Mcp-Session-Id", "fixture")
-        if method == "initialize" or "--http-json" in sys.argv:
+        if method == "initialize" or "--http-json" in sys.argv or variant == "reflect-rpc-error-json":
             self.send_header("Content-Type", "application/json")
         else:
             self.send_header("Content-Type", "text/event-stream")
@@ -366,8 +411,8 @@ class Handler(BaseHTTPRequestHandler):
                 "--resume-extension" in sys.argv
                 and method == "skills/list"
                 and not params.get("cursor")
-            ):
-                event_id = f"skills-{req['id']}"
+            ) or variant == "reflect-rpc-error-resume":
+                event_id = f"reply-{req['id']}"
                 with self.replay_lock:
                     self.replay[event_id] = encoded
                 encoded = f"id: {event_id}\nretry: 0\n\n".encode()
