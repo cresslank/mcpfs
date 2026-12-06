@@ -14,4 +14,4 @@ mcpfs = { path = ".." }
 mcpfs-ioctl = { path = "../ioctl" }
 mcpfs-vfs = { path = "../vfs" }
 nix = { version = "0.29", features = ["user"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }

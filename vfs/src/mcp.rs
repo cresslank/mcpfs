@@ -777,9 +777,12 @@ pub(crate) async fn catalog(
         skill_settings.and_then(|settings| settings.get("directoryRead")?.as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
     let server = filter.server;
+    let filtered = !(filter.allow.is_empty() && filter.deny.is_empty());
     let hidden = add_tools(&mut paths, tools, scripts, filter)?;
     let tree = Tree::build(paths)?;
-    eprintln!("mcpfs: server {server:?}: hid {hidden} tools");
+    if filtered {
+        eprintln!("mcpfs: server {server:?}: hid {hidden} tools");
+    }
     Ok(tree)
 }
 

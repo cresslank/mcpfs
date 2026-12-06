@@ -30,6 +30,7 @@ impl ServiceRole for RawClient {
 
 pub(crate) struct StdioTransport {
     child: Child,
+    peer_closed: bool,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
 }
@@ -39,11 +40,13 @@ impl StdioTransport {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()?;
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
             child,
+            peer_closed: false,
             transport: AsyncRwTransport::new(stdout, stdin),
             catalog: CatalogRequests::default(),
         })
@@ -62,22 +65,33 @@ impl Transport<RoleClient> for StdioTransport {
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        while let Some(message) = self.transport.receive().await {
+        loop {
+            let message = tokio::select! {
+                biased;
+                message = self.transport.receive() => message,
+                _ = self.child.wait() => None,
+            };
+            let Some(message) = message else {
+                self.peer_closed = true;
+                return None;
+            };
             match self.catalog.decode(message) {
                 Ok(message) => return Some(message),
-                Err(error) => {
-                    eprintln!("mcpfs: decoding stdio response: {error}");
-                }
+                Err(error) => eprintln!("mcpfs: decoding stdio response: {error}"),
             }
         }
-        None
     }
 
     async fn close(&mut self) -> io::Result<()> {
-        self.transport.close().await?;
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
-            Ok(status) => status.map(|_| ()),
-            Err(_) => self.child.kill().await,
-        }
+        let closed = self.transport.close().await;
+        let reaped = if self.peer_closed {
+            self.child.kill().await
+        } else {
+            match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+                Ok(status) => status.map(|_| ()),
+                Err(_) => self.child.kill().await,
+            }
+        };
+        closed.and(reaped)
     }
 }

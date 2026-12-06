@@ -5,6 +5,7 @@ import contextlib
 import errno
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -346,8 +347,8 @@ def check_merged_catalog(root):
 
 
 @contextlib.contextmanager
-def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
-    path.mkdir()
+def mounted(path, mount_args=(), server_args=(), *, named_servers=(), expect_exit=0):
+    path.mkdir(exist_ok=True)
     command = [sys.argv[1], "mount"]
     if named_servers:
         command.append(path)
@@ -367,14 +368,14 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
             )
     else:
         command.extend(["stdio://", path, *mount_args, "--", *sys.argv[2:], *server_args])
-    proc = subprocess.Popen(command)
+    proc = subprocess.Popen(command, stderr=subprocess.PIPE if expect_exit else None)
     try:
         deadline = time.monotonic() + 30
         while not os.path.ismount(path):
             if proc.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError(f"mount failed, daemon exit {proc.poll()}")
             time.sleep(0.05)
-        yield path
+        yield path, proc
     finally:
         try:
             if os.path.ismount(path):
@@ -385,7 +386,36 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-    assert proc.returncode == 0
+            if proc.stderr is not None:
+                proc.stderr.close()
+    assert proc.returncode == expect_exit
+
+
+def check_lifecycle(root):
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with mounted(root) as (_, daemon):
+            # Pin the mount without issuing FUSE flush on close after shutdown.
+            fd = os.open(root / "search", os.O_PATH)
+            try:
+                daemon.send_signal(sig)
+                assert daemon.wait(timeout=2) == 0
+                assert list(root.iterdir()) == []
+            finally:
+                os.close(fd)
+
+    with mounted(root, named_servers=("fixture",), expect_exit=1) as (_, daemon):
+        tasks = Path(f"/proc/{daemon.pid}/task")
+        [child] = [
+            int(pid)
+            for children in tasks.glob("*/children")
+            for pid in children.read_text().split()
+        ]
+        os.kill(child, signal.SIGKILL)
+        assert daemon.wait(timeout=2) == 1
+        assert list(root.iterdir()) == []
+        assert daemon.stderr.read().decode().splitlines() == [
+            'mcpfs-fusefs: MCP server "fixture" disconnected'
+        ]
 
 
 def main():
@@ -401,24 +431,25 @@ def main():
             Path(tmp) / "mount with spaces",
             ("--resource", "param://one", *wide_resources),
             ("--call-log", call_log, "--request-log", request_log),
-        ) as root:
+        ) as (root, _):
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
-        with mounted(Path(tmp) / "tools-only", server_args=("--tools-only",)) as root:
+        with mounted(Path(tmp) / "tools-only", server_args=("--tools-only",)) as (root, _):
             assert {p.name for p in root.iterdir()} == {"search", "tools"}
             assert not (root / "resources").exists() and not (root / "skills").exists()
-        with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as root:
+        with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as (root, _):
             assert {p.name for p in root.iterdir()} == {"search"}
             assert run_search(root, "lookup") == []
         for protocol in ("--modern", "--legacy"):
-            with mounted(Path(tmp) / protocol, server_args=("--watch", protocol)) as root:
+            with mounted(Path(tmp) / protocol, server_args=("--watch", protocol)) as (root, _):
                 check_resource_notifications(root)
         gate = Path(tmp) / "gate"
         gate.mkdir()
-        with mounted(Path(tmp) / "concurrent", server_args=("--hold-tool", gate)) as root:
+        with mounted(Path(tmp) / "concurrent", server_args=("--hold-tool", gate)) as (root, _):
             check_concurrent_requests(root, gate)
-        with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
+        with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as (root, _):
             check_merged_catalog(root)
+        check_lifecycle(Path(tmp) / "lifecycle")
 
 
 if __name__ == "__main__":
