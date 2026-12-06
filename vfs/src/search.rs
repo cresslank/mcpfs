@@ -11,7 +11,7 @@ use crate::tool::ScriptPaths;
 use crate::tree::{DESCRIPTION, Entry, FRONTMATTER, NAME, NAMESPACES, ROOT, Tree, URI};
 
 const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--] QUERY\n\
-Search names and descriptions for a case-insensitive literal substring.\n\
+Search names, descriptions, and original resource URIs for a case-insensitive literal substring.\n\
 Print matching paths relative to the mount root.";
 
 const ROW: &str = "#[";
@@ -141,7 +141,7 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
         if options {
             match arg {
                 "-h" | "--help" => {
-                    println!("{USAGE}");
+                    stdout_open(writeln!(io::stdout().lock(), "{USAGE}"))?;
                     return Ok(true);
                 }
                 "--" => {
