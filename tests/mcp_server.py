@@ -190,15 +190,18 @@ def dispatch(method, params):
         )
         if FIXTURE_NAME and params.get("cursor"):
             names.append(f"{FIXTURE_NAME}_only")
+        if "--args-checks" in sys.argv and params.get("cursor"):
+            names.append("need")
         result = {
             **CACHE,
             "tools": [
                 {
                     "name": name,
                     "description": "Return the arguments",
-                    "inputSchema": {"type": "object", "properties": {}}
-                    if name == "bad/tool"
-                    else SCHEMA,
+                    "inputSchema": {
+                        "bad/tool": {"type": "object", "properties": {}},
+                        "need": {**SCHEMA, "required": ["value"]},
+                    }.get(name, SCHEMA),
                     **({"outputSchema": SCHEMA} if name != "result_format" else {}),
                     **(
                         {"annotations": {"readOnlyHint": True}}

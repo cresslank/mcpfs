@@ -1,4 +1,4 @@
-# The generator supplies driver, default_stdin and set_value_type.
+# The generator supplies driver, required_names and set_value_type.
 show_help() {
   local line
   {
@@ -21,6 +21,7 @@ usage_error() {
 fields=()
 raw=()
 pretty=
+declared_options=
 local_options=true
 while (( $# )); do
   if [[ $local_options == true ]]; then
@@ -57,7 +58,10 @@ while (( $# )); do
 
   (( ${#raw[@]} == 0 )) || usage_error 'Pass one JSON object, or use --name VALUE options.'
   set_value_type "$name"
-  [[ $value_type != json-only ]] || usage_error "Cannot infer the type of --$name. Pass a JSON object on stdin or as a positional argument."
+  case $value_type in
+    forbidden) usage_error "unknown option --$name. Declared options: ${declared_options:-none}." ;;
+    json-only) usage_error "Cannot infer the type of --$name. Pass a JSON object as an argument or use - to read JSON from stdin." ;;
+  esac
   if [[ $option == *=* ]]; then
     value=${option#*=}
   elif [[ "|$value_type|" == *'|boolean|'* && ( $# == 1 || $2 == --* ) ]]; then
@@ -72,19 +76,17 @@ while (( $# )); do
 done
 
 args=(invoke "$0")
+if (( ${#fields[@]} == 0 && ${#raw[@]} == 0 )); then
+  usage_error 'Pass {} for a call without arguments, --name VALUE options, a JSON object, or - to read JSON from stdin.'
+fi
+if [[ $required_names == '!' ]]; then
+  usage_error 'Cannot check the required arguments for this tool.'
+fi
 if [[ $pretty == true ]]; then args+=(--pretty); fi
+if [[ -n $required_names ]]; then args+=(--required "$required_names"); fi
 if (( ${#fields[@]} )); then
   args+=(--fields "${fields[@]}")
-elif (( ${#raw[@]} )); then
-  args+=("${raw[@]}")
 else
-  if [[ -t 0 ]]; then
-    if [[ $default_stdin == - ]]; then
-      printf '%s\n' 'Expected a JSON object on stdin. Enter it and press Ctrl-D, or use {} for a call with no arguments.' >&2
-    else
-      default_stdin='{}'
-    fi
-  fi
-  args+=("$default_stdin")
+  args+=("${raw[@]}")
 fi
 exec "$driver" "${args[@]}"

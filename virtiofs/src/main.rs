@@ -24,7 +24,9 @@ const USAGE: &str = "Usage:
   mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] SOCKET --server NAME URL [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
-mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
+mountpoint. Repeat --allow-tool PATTERN or --deny-tool PATTERN per server to
+filter original tool names. * is the only wildcard and deny takes precedence.
+PATH is the absolute path to the mcpfs helper inside the guest.
 UID and GID default to the daemon's effective user and group IDs.";
 
 const OPEN_LIMITS: OpenLimits = OpenLimits {

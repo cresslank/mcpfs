@@ -320,12 +320,25 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
     Ok((bytes, status))
 }
 
+/// The helper rejected its arguments before opening the mounted tool.
+#[derive(Debug)]
+pub struct ToolInputError;
+
+impl std::fmt::Display for ToolInputError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("invalid tool arguments")
+    }
+}
+
+impl std::error::Error for ToolInputError {}
+
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
     let (pretty, args) = match args {
         [flag, args @ ..] if flag == "--pretty" => (true, args),
         _ => (false, args),
     };
-    let (bytes, status) = invoke(file, &mcpfs_vfs::tool_input(args)?)?;
+    let input = mcpfs_vfs::tool_input(args).context(ToolInputError)?;
+    let (bytes, status) = invoke(file, &input)?;
     write_result(&bytes, pretty, status, io::stdout().lock())
 }
 

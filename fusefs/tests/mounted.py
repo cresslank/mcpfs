@@ -5,7 +5,6 @@ import contextlib
 import errno
 import json
 import os
-import pty
 import subprocess
 import sys
 import tempfile
@@ -114,10 +113,18 @@ def check_tool_cli(tool, call_log):
         )
 
     assert "Return the arguments" in output("--help")
-    invalid = subprocess.run([tool], input="", text=True, capture_output=True, timeout=10)
-    assert invalid.returncode != 0 and "JSON object on stdin" in invalid.stderr
+    reader, writer = os.pipe()
+    try:
+        for stdin in [subprocess.DEVNULL, reader]:
+            invalid = subprocess.run(
+                [tool], stdin=stdin, text=True, capture_output=True, timeout=10
+            )
+            assert invalid.returncode == 2 and "Pass {}" in invalid.stderr
+    finally:
+        os.close(reader)
+        os.close(writer)
     invalid = subprocess.run([tool, "--foo=wrong"], text=True, capture_output=True, timeout=10)
-    assert invalid.returncode != 0 and "--foo" in invalid.stderr
+    assert invalid.returncode == 2 and "--foo" in invalid.stderr
     assert not call_log.exists()
 
     args = {"foo": 1234, "enabled": True, "value": "first\nsecond\r\nliteral\\n", "pretty": False}
@@ -125,8 +132,8 @@ def check_tool_cli(tool, call_log):
     flags = ["--foo", "1234", "--enabled", "--value=" + args["value"], "--", "--pretty=false"]
     for argv, stdin, pretty in [
         (["--pretty", *flags], None, True),
-        ([], raw, False),
-        (["--pretty"], raw, True),
+        (["-"], raw, False),
+        (["--pretty", "-"], raw, True),
         ([raw, "--pretty", "false"], None, False),
     ]:
         result = output(*argv, stdin=stdin)
@@ -136,24 +143,10 @@ def check_tool_cli(tool, call_log):
             assert result == json.dumps(json.loads(result), separators=(",", ":")) + "\n"
     assert call_log.read_text().splitlines() == ["do_stuff"] * 4
 
-    master, slave = pty.openpty()
-    try:
-        empty = tool.with_name("bad%2Ftool")
-        result = subprocess.run(
-            [empty], stdin=slave, text=True, capture_output=True, check=True, timeout=10
-        )
-        assert not result.stderr
-        assert json.loads(result.stdout) == {}
-        os.write(master, b'{"foo":42}\n\x04')
-        prompt = subprocess.run([tool], stdin=slave, text=True, capture_output=True, timeout=10)
-        assert prompt.returncode == 0 and "JSON object on stdin" in prompt.stderr
-        assert json.loads(prompt.stdout) == {"foo": 42}
-    finally:
-        os.close(master)
-        os.close(slave)
-    for stdin, expected in [("", {}), ('{"extra":7}', {"extra": 7})]:
-        result = subprocess.check_output([empty], input=stdin, text=True, timeout=10)
-        assert json.loads(result) == expected
+    empty = tool.with_name("bad%2Ftool")
+    assert json.loads(subprocess.check_output([empty, "{}"], text=True, timeout=10)) == {}
+    result = subprocess.check_output([empty, "-"], input='{"extra":7}', text=True, timeout=10)
+    assert json.loads(result) == {"extra": 7}
 
 
 def check_tool_results(tool):

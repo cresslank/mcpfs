@@ -9,9 +9,10 @@ use mcpfs_vfs::{ScriptPaths, Vfs, parse_mount};
 use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--request-timeout SECONDS] [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--request-timeout SECONDS] [--allow-tool PATTERN]... [--deny-tool PATTERN]... [-- PROGRAM ARG...]
+mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--command PROGRAM ARG...] [--server NAME URI ...]...
 
+Tool filters match original tool names; * is the only wildcard and deny takes precedence.
 In a named mount, --command consumes arguments up to the next --server.";
 
 fn mount(args: &[OsString]) -> Result<bool> {
@@ -62,7 +63,11 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("mcpfs-fusefs: {e:#}");
-            ExitCode::FAILURE
+            if mcpfs::is_usage_error(&e) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
