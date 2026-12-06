@@ -9,7 +9,7 @@ use fuse_backend_rs::abi::fuse_abi::{
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
 use fuse_backend_rs::transport::{FuseBuf, Reader, VirtioFsWriter, Writer};
-use mcpfs_ioctl::{FRAME, Prepared, RUN, Run};
+use mcpfs_ioctl::{FRAME, Prepared, RUN};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost::vhost_user::{Error as VhostError, Listener};
@@ -60,14 +60,9 @@ struct Job {
     memory: Memory,
 }
 
-enum Action {
-    Open(u64),
-    Invoke(Run),
-}
-
 enum Dispatch {
     Done(usize),
-    Deferred(u64, OwnedSemaphorePermit, Action),
+    DeferredOpen(u64, OwnedSemaphorePermit, u64),
 }
 
 impl Job {
@@ -224,11 +219,7 @@ impl Backend {
             let Ok(slot) = self.opens.clone().try_acquire_owned() else {
                 return job.error(&header, libc::EAGAIN);
             };
-            return Ok(Dispatch::Deferred(
-                header.unique,
-                slot,
-                Action::Open(header.nodeid),
-            ));
+            return Ok(Dispatch::DeferredOpen(header.unique, slot, header.nodeid));
         }
         if header.opcode == Opcode::Ioctl as u32 {
             if len < size_of::<InHeader>() + size_of::<IoctlIn>() {
@@ -264,13 +255,26 @@ impl Backend {
                 &input[..in_size],
                 request.out_size,
             ) {
-                Ok(Prepared::Run(run)) => Ok(Dispatch::Deferred(
-                    header.unique,
-                    slot.expect("RUN has an execution slot"),
-                    Action::Invoke(run),
-                )),
-                Ok(Prepared::Reply(bytes)) => job
-                    .reply(header.unique, Ok((IoctlOut::default(), bytes.as_slice())))
+                Ok(Prepared::Run(run)) => {
+                    let len = job.reply(header.unique, Ok((IoctlOut::default(), &[])))?;
+                    let fs = self.fs.clone();
+                    self.fs.runtime.spawn(async move {
+                        let _slot = slot.expect("RUN has an execution slot");
+                        run.execute(&fs.vfs).await;
+                    });
+                    Ok(Dispatch::Done(len))
+                }
+                Ok(Prepared::Reply(result, bytes)) => job
+                    .reply(
+                        header.unique,
+                        Ok((
+                            IoctlOut {
+                                result,
+                                ..Default::default()
+                            },
+                            bytes.as_slice(),
+                        )),
+                    )
                     .map(Dispatch::Done),
                 Err(error) => job.error(&header, error),
             };
@@ -348,43 +352,17 @@ impl Backend {
             Err(error) => {
                 job.finish(|| Err(error));
             }
-            Ok(Dispatch::Deferred(unique, slot, action)) => {
+            Ok(Dispatch::DeferredOpen(unique, slot, inode)) => {
                 let fs = self.fs.clone();
                 let epoch = *fs.epoch.lock().unwrap();
                 self.fs.runtime.spawn(async move {
                     let _slot = slot;
-                    match action {
-                        Action::Open(inode) => {
-                            let result = fs.open_file(inode).await;
-                            let current = fs.epoch.lock().unwrap();
-                            let sent = *current == epoch
-                                && job.finish(|| {
-                                    job.reply(unique, result.map(|open| (open, &[][..])))
-                                });
-                            if !sent && let Ok(open) = result {
-                                fs.ioctls.release(&fs.vfs, inode, open.fh);
-                            }
-                        }
-                        Action::Invoke(run) => {
-                            let result = run.execute(&fs.vfs).await;
-                            let current = fs.epoch.lock().unwrap();
-                            if *current == epoch {
-                                job.finish(|| {
-                                    job.reply(
-                                        unique,
-                                        result.map(|result| {
-                                            (
-                                                IoctlOut {
-                                                    result,
-                                                    ..Default::default()
-                                                },
-                                                &[][..],
-                                            )
-                                        }),
-                                    )
-                                });
-                            }
-                        }
+                    let result = fs.open_file(inode).await;
+                    let current = fs.epoch.lock().unwrap();
+                    let sent = *current == epoch
+                        && job.finish(|| job.reply(unique, result.map(|open| (open, &[][..]))));
+                    if !sent && let Ok(open) = result {
+                        fs.ioctls.release(&fs.vfs, inode, open.fh);
                     }
                 });
             }

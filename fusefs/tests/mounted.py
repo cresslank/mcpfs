@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -227,8 +228,19 @@ def check_cache(root, call_log):
     for name, error_field in [("fail", "isError"), ("rpc_error", "error")]:
         before = calls(name)
         for _ in range(2):
-            assert invoke(root / f"tools/{name}", {}, expected=1)[error_field]
+            result = invoke(root / f"tools/{name}", {}, expected=1)
+            assert result["error"]["outcome"] == "failed"
+            if error_field == "error":
+                assert result["error"] == {
+                    "outcome": "failed",
+                    "message": "tool rpc error",
+                    "code": -32042,
+                    "data": {"fixture": True},
+                }
+            else:
+                assert result["isError"] is True
         assert calls(name) == before + 2
+        print(f"{name}: exit 1 (failed), RPC code {result['error'].get('code')}")
 
 
 def check_resource_notifications(root):
@@ -285,15 +297,96 @@ def check_concurrent_requests(root, gate):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         held = pool.submit(invoke, tools / "do_stuff", {"foo": 1})
         try:
-            deadline = time.monotonic() + 5
-            while not (gate / "started").exists():
-                assert not held.done() and time.monotonic() < deadline, "tool never reached MCP"
-                time.sleep(0.01)
+            eventually(lambda: (gate / "started").exists(), "tool never reached MCP")
             pool.submit(check_independent_requests).result(timeout=10)
             assert not held.done()
         finally:
             (gate / "release").touch()
         assert held.result(timeout=5) == {"foo": 1}
+
+
+def eventually(condition, description, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, description
+        time.sleep(0.01)
+
+
+def check_call_outcomes(root):
+    calls = root / "outcome-calls"
+    requests = root / "outcome-requests"
+    with mounted(
+        root / "outcomes",
+        ("--request-timeout", "1", "--resource", "cache://fixture/stall"),
+        ("--sleep-tool", "--stall-read-once", "--call-log", calls, "--request-log", requests),
+    ) as (path, _):
+        resources = path / "resources/cache/fixture"
+        shared = resources / "shared"
+        assert shared.read_text() == shared.read_text() == "1"
+        sleep = path / "tools/sleep"
+        error = invoke(sleep, {"seconds": 2}, expected=3)["error"]
+        assert error["outcome"] == "unknown" and "timeout" in error["message"]
+        print("timeout: exit 3 (unknown)")
+        assert shared.read_text() == "2"
+        assert shared.read_text() == "3"
+        eventually(lambda: "sleep completed" in calls.read_text(), "timed-out call never completed")
+
+        barrier = threading.Barrier(4)
+
+        def read_stalled():
+            barrier.wait(timeout=1)
+            try:
+                return (resources / "stall").read_text()
+            except OSError as error:
+                return error.errno
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            batch = [pool.submit(read_stalled) for _ in range(4)]
+            assert [read.result(timeout=2) for read in batch] == [errno.EIO] * 4
+        assert (resources / "stall").read_text() == "2"
+
+    with mounted(
+        root / "abandon",
+        server_args=("--sleep-tool", "--call-log", calls, "--request-log", requests),
+    ) as (path, _):
+        baseline = requests.read_text().splitlines().count("notifications/cancelled")
+        started = calls.read_text().splitlines().count("sleep")
+        with subprocess.Popen([path / "tools/sleep", "--seconds", "3"]) as helper:
+            try:
+                eventually(
+                    lambda: calls.read_text().splitlines().count("sleep") == started + 1,
+                    "tool did not start",
+                )
+            finally:
+                helper.kill()
+            assert helper.wait(timeout=1) == -signal.SIGKILL
+            eventually(
+                lambda: requests.read_text().splitlines().count("notifications/cancelled")
+                == baseline + 1,
+                "no MCP cancellation after helper RELEASE",
+                timeout=1,
+            )
+        print("killed helper: fixture received notifications/cancelled")
+
+    for mode, flags, name, args, limit, diagnostic in [
+        ("oversized", ("--oversize-tool",), "oversize", {}, 5, "exceeded the 16 MiB line size limit"),
+        ("blocked", ("--stop-reading-after", "lookup"), "do_stuff", {"value": "x" * 262144}, 1, "timeout"),
+        ("closed-stdin", ("--close-stdin-after", "lookup"), "do_stuff", {}, 5, "failed while writing"),
+    ]:
+        with mounted(
+            root / mode, ("--request-timeout", str(limit)), flags, expect_exit=1
+        ) as (path, daemon):
+            if mode != "oversized":
+                assert invoke(path / "tools/lookup", {}) == {}
+            started = time.monotonic()
+            error = invoke(path / f"tools/{name}", args, expected=3)["error"]
+            elapsed = time.monotonic() - started
+            assert elapsed < (limit + 1 if mode == "blocked" else 2), (mode, elapsed)
+            assert (error["outcome"], diagnostic in error["message"]) == ("unknown", True)
+            assert daemon.wait(timeout=2) == 1
+            assert not os.path.ismount(path)
+            assert b"disconnected" in daemon.stderr.read()
+            print(f"{mode}: exit 3 (unknown) in {elapsed:.2f}s; daemon unmounted and exited 1")
 
 
 def check_merged_catalog(root):
@@ -450,6 +543,7 @@ def main():
         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as (root, _):
             check_merged_catalog(root)
         check_lifecycle(Path(tmp) / "lifecycle")
+        check_call_outcomes(Path(tmp))
 
 
 if __name__ == "__main__":

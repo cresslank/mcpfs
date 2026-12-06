@@ -197,15 +197,13 @@ impl Filesystem for Mount {
         reply: ReplyIoctl,
     ) {
         match self.ioctls.prepare(&self.vfs, ino, fh, cmd, input, output) {
-            Ok(Prepared::Reply(bytes)) => reply.ioctl(0, &bytes),
+            Ok(Prepared::Reply(status, bytes)) => reply.ioctl(status, &bytes),
             Ok(Prepared::Run(run)) => {
                 let vfs = self.vfs.clone();
                 self.runtime.spawn(async move {
-                    match run.execute(&vfs).await {
-                        Ok(status) => reply.ioctl(status, &[]),
-                        Err(error) => reply.error(error),
-                    }
+                    run.execute(&vfs).await;
                 });
+                reply.ioctl(0, &[]);
             }
             Err(error) => reply.error(error),
         }

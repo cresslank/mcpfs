@@ -163,7 +163,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             ))
         };
         tokio::pin!(shutdown);
-        let (vfs, sessions) = tokio::select! {
+        let (vfs, mut sessions) = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
             result = Vfs::connect(servers, &scripts, Some(OPEN_LIMITS)) => result?,
@@ -186,6 +186,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             biased;
             signal = &mut shutdown => signal,
             result = serve => result.map(|()| ExitCode::SUCCESS),
+            result = sessions.ended() => result.map(|()| ExitCode::SUCCESS),
         };
         // Release the name even while closing the MCP sessions or a guest is still connected.
         drop(socket);

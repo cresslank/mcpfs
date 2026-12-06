@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node, Tree};
@@ -95,7 +95,9 @@ impl AsRef<[u8]> for ReadBytes {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolStatus {
     Json,
-    Error,
+    Failed,
+    Unknown,
+    NotSent,
     Text,
 }
 
@@ -103,6 +105,27 @@ pub struct ToolOutput {
     /// Compact JSON, including the encoded string for verbatim text.
     pub bytes: Vec<u8>,
     pub status: ToolStatus,
+}
+
+impl ToolStatus {
+    fn outcome(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::NotSent => "not_sent",
+            Self::Json | Self::Text => unreachable!("successful tool result"),
+        }
+    }
+}
+
+impl ToolOutput {
+    pub fn diagnostic(status: ToolStatus, message: impl std::fmt::Display) -> Self {
+        let error = json!({"message": message.to_string(), "outcome": status.outcome()});
+        Self {
+            bytes: serde_json::to_vec(&json!({"error": error})).unwrap(),
+            status,
+        }
+    }
 }
 
 struct OpenFile {
@@ -495,6 +518,7 @@ impl Vfs {
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
+        released: oneshot::Receiver<()>,
     ) -> Result<ToolOutput, FsError> {
         self.validate_tool(ino, fh)?;
         let node = self.node(ino)?;
@@ -504,17 +528,21 @@ impl Vfs {
         let backend = &self.backends[node.server];
         let result = mcp::call(
             &backend.client,
+            &backend.cache,
             &tool.name,
             arguments,
             backend.request_timeout,
+            Some(released),
         )
         .await;
-        // A failed tool call may also have changed remote state.
-        backend.cache.clear();
-        Ok(result.unwrap_or_else(|error| ToolOutput {
-            bytes: serde_json::to_vec(&json!({"error": {"message": error.to_string()}})).unwrap(),
-            status: ToolStatus::Error,
-        }))
+        // A known failure can also have changed remote state. An unknown
+        // result can still be changing it after this invocation returns.
+        match result.status {
+            ToolStatus::Unknown => backend.cache.quarantine(),
+            ToolStatus::NotSent => {}
+            _ => backend.cache.clear(),
+        }
+        Ok(result)
     }
 }
 

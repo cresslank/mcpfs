@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -192,6 +193,10 @@ def dispatch(method, params):
             names.append(f"{FIXTURE_NAME}_only")
         if "--args-checks" in sys.argv and params.get("cursor"):
             names.append("need")
+        if params.get("cursor"):
+            for flag, name in [("--sleep-tool", "sleep"), ("--oversize-tool", "oversize")]:
+                if flag in sys.argv:
+                    names.append(name)
         result = {
             **CACHE,
             "tools": [
@@ -201,6 +206,11 @@ def dispatch(method, params):
                     "inputSchema": {
                         "bad/tool": {"type": "object", "properties": {}},
                         "need": {**SCHEMA, "required": ["value"]},
+                        "sleep": {
+                            "type": "object",
+                            "properties": {"seconds": {"type": "number"}},
+                            "required": ["seconds"],
+                        },
                     }.get(name, SCHEMA),
                     **({"outputSchema": SCHEMA} if name != "result_format" else {}),
                     **(
@@ -249,6 +259,7 @@ def dispatch(method, params):
                 text = text.upper()
             part = {"text": text}
         return {**CACHE, "contents": [{"uri": uri, **part}]}
+
     if method == "tools/call":
         if "--call-log" in sys.argv:
             with open(sys.argv[sys.argv.index("--call-log") + 1], "a") as log:
@@ -256,9 +267,14 @@ def dispatch(method, params):
         name = params["name"]
         if name == "rpc_error":
             raise KeyError("tool rpc error")
+        if name == "oversize":
+            return {"content": [{"type": "text", "text": "x" * (20 * 1024 * 1024)}]}
         arguments = params["arguments"]
         if name == "sleep":
             time.sleep(arguments["seconds"])
+            if "--call-log" in sys.argv:
+                with open(sys.argv[sys.argv.index("--call-log") + 1], "a") as log:
+                    print("sleep completed", file=log)
         if name == "result_format":
             return {"resultType": "complete", **RESULTS[arguments["value"]]}
         text = f"{FIXTURE_NAME}:{name}" if FIXTURE_NAME else name
@@ -322,6 +338,8 @@ class Handler(BaseHTTPRequestHandler):
         reply = {"jsonrpc": "2.0", "id": req["id"]}
         if method == "server/discover":
             reply["error"] = {"code": -32601, "message": "use initialize"}
+        elif method == "tools/call" and params["name"] == "rpc_error":
+            reply["error"] = rpc_tool_error()
         else:
             reply["result"] = dispatch(method, params)
         encoded = json.dumps(reply).encode()
@@ -347,6 +365,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
 
+def rpc_tool_error():
+    return {"code": -32042, "message": "tool rpc error", "data": {"fixture": True}}
+
+
 def serve_stdio():
     subscriptions = {}
     reply_lock = threading.Lock()
@@ -354,6 +376,17 @@ def serve_stdio():
     request_log = (
         Path(sys.argv[sys.argv.index("--request-log") + 1]) if "--request-log" in sys.argv else None
     )
+    stop_after = (
+        sys.argv[sys.argv.index("--stop-reading-after") + 1]
+        if "--stop-reading-after" in sys.argv
+        else None
+    )
+    close_after = (
+        sys.argv[sys.argv.index("--close-stdin-after") + 1]
+        if "--close-stdin-after" in sys.argv
+        else None
+    )
+    stalled_read = False
 
     def send(message):
         with reply_lock:
@@ -367,6 +400,9 @@ def serve_stdio():
                 return
             time.sleep(0.01)
         send(reply)
+
+    def send_sleep(reply, method, params):
+        send({**reply, "result": dispatch(method, params)})
 
     for line in sys.stdin:
         request = json.loads(line)
@@ -384,6 +420,15 @@ def serve_stdio():
                 }
             continue
         reply = {"jsonrpc": "2.0", "id": request["id"]}
+        if method == "tools/call" and params["name"] == "sleep":
+            threading.Thread(target=send_sleep, args=(reply, method, params), daemon=True).start()
+            continue
+        if "--stall-read-once" in sys.argv and method == "resources/read":
+            uri = params["uri"]
+            if uri == "cache://fixture/stall" and not stalled_read:
+                stalled_read = True
+                READS[uri] += 1
+                continue
         if "--watch" in sys.argv:
             if method == "subscriptions/listen":
                 requested = params["notifications"]
@@ -429,11 +474,20 @@ def serve_stdio():
         try:
             reply["result"] = dispatch(method, params)
         except KeyError as exc:
-            reply["error"] = {"code": -32601, "message": str(exc)}
+            reply["error"] = (
+                rpc_tool_error()
+                if method == "tools/call" and params["name"] == "rpc_error"
+                else {"code": -32601, "message": str(exc)}
+            )
+        closing = method == "tools/call" and params["name"] == close_after
+        if closing:
+            os.close(sys.stdin.fileno())
         if gate and method == "tools/call" and params["name"] == "do_stuff":
             threading.Thread(target=send_held, args=(reply,), daemon=True).start()
         else:
             send(reply)
+        if closing or (method == "tools/call" and params["name"] == stop_after):
+            threading.Event().wait()
 
 
 if __name__ == "__main__":

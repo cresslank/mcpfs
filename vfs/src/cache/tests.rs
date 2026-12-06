@@ -20,23 +20,29 @@ fn data(bytes: &[u8]) -> Data {
 }
 
 #[tokio::test]
-async fn waiter_can_fill_cache_after_an_inflight_error() {
+async fn current_readers_share_a_failure_but_the_next_open_retries() {
     let cache = Cache::default();
     let item = resource(1);
     let fail = async {
         tokio::task::yield_now().await;
         anyhow::bail!("temporary failure")
     };
-    let (first, retry) = tokio::join!(biased;
+    let (first, waiter) = tokio::join!(biased;
         cache.get(&item, fail),
-        cache.get(&item, async { Ok(data(b"contents")) })
+        cache.get(&item, async { anyhow::bail!("waiter unexpectedly retried") })
     );
-    assert!(first.is_err());
+    for result in [first, waiter] {
+        assert_eq!(result.unwrap_err().to_string(), "temporary failure");
+    }
+    let retry = cache
+        .get(&item, async { Ok(data(b"contents")) })
+        .await
+        .unwrap();
     let hit = cache
         .get(&item, async { anyhow::bail!("unexpected miss") })
         .await
         .unwrap();
-    assert!(Arc::ptr_eq(&retry.unwrap().bytes, &hit.bytes));
+    assert!(Arc::ptr_eq(&retry.bytes, &hit.bytes));
 }
 
 #[tokio::test]

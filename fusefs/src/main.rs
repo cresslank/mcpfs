@@ -90,24 +90,23 @@ async fn serve(
     result.and(unmounted)
 }
 
-fn run() -> Result<bool> {
+fn run() -> Result<u8> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag] | [_, flag]
             if (flag == "--help" || flag == "-h") && (args.len() == 1 || args[0] == "mount") =>
         {
             println!("{USAGE}");
-            Ok(true)
+            Ok(0)
         }
-        [op, rest @ ..] if op == "mount" => mount(rest),
+        [op, rest @ ..] if op == "mount" => mount(rest).map(|success| u8::from(!success)),
         _ => mcpfs::run_helper(&args),
     }
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(status) => ExitCode::from(status),
         Err(e) => {
             eprintln!("mcpfs-fusefs: {e:#}");
             if mcpfs::is_usage_error(&e) {

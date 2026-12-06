@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use tokio::sync::{OnceCell, watch};
 
-use crate::mcp::{self, Client};
+use crate::mcp::{self, Client, TransportFault};
 use crate::tree::Resource;
 
 pub(crate) const TTL: Duration = Duration::from_secs(30);
@@ -58,8 +58,11 @@ struct State {
     // Most recently used at the back. The queue is capped at MAX_ENTRIES.
     ready: VecDeque<Entry>,
     ready_bytes: usize,
-    pending: HashMap<Resource, Arc<OnceCell<Data>>>,
+    pending: HashMap<Resource, Arc<ReadSlot>>,
+    bypass_until: Option<Instant>,
 }
+
+type ReadSlot = OnceCell<Result<Data, Arc<str>>>;
 
 impl State {
     fn cached(&mut self, resource: &Resource, now: Instant) -> Option<Data> {
@@ -99,7 +102,7 @@ impl State {
 struct PendingRead<'a> {
     state: &'a Mutex<State>,
     resource: &'a Resource,
-    slot: Option<Arc<OnceCell<Data>>>,
+    slot: Option<Arc<ReadSlot>>,
 }
 
 impl Drop for PendingRead<'_> {
@@ -108,8 +111,7 @@ impl Drop for PendingRead<'_> {
             return;
         };
         let mut state = self.state.lock().unwrap();
-        // A waiter can retry a failed or cancelled load using the same slot.
-        // Remove it when only the map and this reader hold a reference.
+        // If the loader was dropped, the remaining waiters can take over.
         if Arc::strong_count(&slot) == 2
             && state
                 .pending
@@ -128,11 +130,29 @@ impl Drop for PendingRead<'_> {
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     interests: Arc<OnceLock<watch::Sender<VecDeque<Arc<str>>>>>,
+    pub(crate) fault: Arc<watch::Sender<Option<TransportFault>>>,
 }
 
 impl Cache {
     pub(crate) fn clear(&self) {
-        let stale = std::mem::take(&mut *self.state.lock().unwrap());
+        self.reset(false);
+    }
+
+    pub(crate) fn quarantine(&self) {
+        self.reset(true);
+    }
+
+    fn reset(&self, quarantine: bool) {
+        let stale = {
+            let mut state = self.state.lock().unwrap();
+            let stale = std::mem::take(&mut *state);
+            state.bypass_until = if quarantine {
+                Some(Instant::now() + TTL)
+            } else {
+                stale.bypass_until
+            };
+            stale
+        };
         drop(stale);
     }
 
@@ -185,7 +205,7 @@ impl Cache {
         deadline: Duration,
     ) -> Result<Data> {
         let data = self
-            .get(resource, mcp::read(client, resource, deadline))
+            .get(resource, mcp::read(client, self, resource, deadline))
             .await?;
         self.record_read(&resource.uri, &data);
         Ok(data)
@@ -215,21 +235,29 @@ impl Cache {
             slot: Some(slot),
         };
         let slot = pending.slot.as_ref().unwrap();
-        let result = slot.get_or_try_init(|| load).await.cloned();
-        if let Ok(data) = &result {
-            let mut state = self.state.lock().unwrap();
-            // Invalidation can detach this fetch while it is in flight.
-            if state
-                .pending
-                .get(resource)
-                .is_some_and(|entry| Arc::ptr_eq(entry, slot))
+        let result = slot
+            .get_or_init(|| async { load.await.map_err(|e| Arc::from(format!("{e:#}"))) })
+            .await
+            .clone();
+        let mut state = self.state.lock().unwrap();
+        // Existing readers retain this result, but a new open can retry a failure.
+        // Invalidation can also detach this fetch while it is in flight.
+        if state
+            .pending
+            .get(resource)
+            .is_some_and(|entry| Arc::ptr_eq(entry, slot))
+        {
+            let (resource, _) = state.pending.remove_entry(resource).unwrap();
+            if let Ok(data) = &result
+                && state
+                    .bypass_until
+                    .is_none_or(|until| data.fetched.started >= until)
             {
-                let (resource, _) = state.pending.remove_entry(resource).unwrap();
                 state.insert(resource, data, Instant::now());
             }
-            drop(pending.slot.take());
         }
-        result
+        drop(pending.slot.take());
+        result.map_err(anyhow::Error::msg)
     }
 }
 

@@ -130,7 +130,7 @@ tools/do_stuff
 
 - **Resources** use cached bytes on open when available. A text response becomes UTF-8, a blob becomes its decoded bytes, and a multipart reply becomes a JSON array preserving the individual content blocks. An open fd keeps a consistent copy across seeks and partial reads. Until a file is opened, its size comes from the listing, or is zero if the server supplied none.
 - **Skills** use the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/). The driver follows paginated manifests, verifies advertised SHA-256 digests and sizes on open, and enumerates dynamic skills through `resources/directory/read` where available. Listed `skill://` resources are also visible under `skills/`. An extension-declared skill with another URI scheme lives at `skills/~scheme/<scheme>/…`. All skill files are ordinary, non-executable data.
-- **Tools** are executable Bash scripts. Open one as text to read its name, description, and schemas in comments above the executable logic. Pass `--help` to print that information. Invocations write their result to stdout. A tool error, protocol error, or invalid input yields a nonzero exit.
+- **Tools** are executable Bash scripts. Open one as text to read its name, description, and schemas in comments above the executable logic. Pass `--help` to print that information.
 - **Names** preserve URI scheme, authority, and slash-separated path. Unsafe bytes, a literal percent or tilde, and dot segments use uppercase percent encoding. Empty components use `~empty`. Non-hierarchical URIs use `~opaque`. Query strings and fragments stay on the final component after `~suffix`. If a resource is also a parent (e.g. `foo://a/b` and `foo://a/b/c`), its own bytes live at `resources/foo/a/b/~value`. Overlong components and paths use SHA-256 names. The original URI and tool name are available as xattrs.
 - **Discovery** runs once per server and follows pagination. Each of `resources/`, `skills/`, and `tools/` appears when it contains an entry. Remount to refresh names. Repeat `--resource URI` for concrete template instances. Prompts, sampling, interactive elicitation, and interactive OAuth flows have no filesystem mapping.
 
@@ -167,7 +167,17 @@ Undeclared named options are rejected unless the schema explicitly sets `additio
 
 Pass `{}` for a call without arguments. With no arguments the tool reports a usage error; stdin is only read when you pass `-`. Plain object schemas require every top-level `required` argument in either input mode. Schemas composed with root `allOf`, `anyOf`, `oneOf`, or a reference are left to the server. Local usage and input errors exit 2, print a message to stderr, and send no tool request.
 
-A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. Tool and RPC errors print their JSON diagnostics.
+A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim.
+
+| Exit status | Meaning | `error.outcome` on stdout |
+| --- | --- | --- |
+| `0` | The server returned a successful result. | |
+| `1` | The server returned `isError: true` or a JSON-RPC error. | `"failed"` |
+| `2` | Invalid local usage or input. The helper prints a diagnostic on stderr and sends nothing. | |
+| `3` | The call may have run, but the helper did not get a usable result. | `"unknown"` |
+| `4` | mcpfs did not send the call, for example because the server was already disconnected. | `"not_sent"` |
+
+JSON-RPC errors preserve the server's `code`, `message`, and optional `data` in the `error` object. Tool errors preserve the server result, including `isError`, and add the `error` object. A call that exits `3` may already have changed remote state. Do not retry it blindly; check what happened first. mcpfs does not retry tool calls.
 
 JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pretty=false` to select compact output. Both JSON modes preserve newlines inside strings as JSON escapes and end the document with a newline. Plain text keeps its original line endings.
 
@@ -179,7 +189,9 @@ Each server keeps up to 256 entries and 16 MiB of resource and skill contents an
 
 The driver updates a resource's modification time when an open observes different bytes. Reads of identical bytes preserve that timestamp. Attribute lookups use the last observed metadata without fetching the resource.
 
-Every tool invocation sends a separate MCP request. A tool call clears its server's cached resource and skill contents when it finishes. When a server supports resource subscriptions, the mount watches up to eight recently read, cacheable URIs per server. A resource update evicts that URI, and a resource list change clears the server's cache. The TTL governs freshness when a resource has no active watch. Remount to refresh names and tool schemas.
+Each invocation sends at most one MCP request. A tool call clears its server's cached resource and skill contents when it finishes. After an unknown outcome, new opens go to the server without caching the returned bytes for 30 seconds; already open files keep their snapshots. Concurrent opens waiting for the same read share its result, including failures. A later open can retry a failed read.
+
+When a server supports resource subscriptions, the mount watches up to eight recently read, cacheable URIs per server. A resource update evicts that URI, and a resource list change clears the server's cache. The TTL governs freshness when a resource has no active watch. Remount to refresh names and tool schemas.
 
 ### Extended attributes
 
@@ -200,14 +212,16 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | ioctl | Linux encoding | Operation |
 | --- | --- | --- |
 | APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
-| RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
-| NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+| RUN | `_IO('M', 0x71)` | Seal the arguments and start one invocation. Returns zero on acceptance, without waiting for a result. |
+| NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. While the call is pending, returns `EAGAIN`. A nonempty frame carries status 1 (JSON), 2 (server reported failure), 3 (verbatim text encoded as a JSON string), 4 (unknown outcome), or 5 (not sent). A zero-length frame means EOF. |
 
-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. Set `--request-timeout SECONDS` on a server to change its limit. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
+The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. Closing the invocation's file handle requests best-effort cancellation of any pending call and frees its buffers.
+
+The five-second default deadline covers sending and waiting for a reply, with up to one extra second for cancellation and result delivery. Set `--request-timeout SECONDS` per server to change the deadline for both tool calls and resource reads. If a stdio pipe closes or blocks a write past the grace period, mcpfs kills the child and retires the session. Stdio limits each incoming JSON-RPC payload to 16 MiB, not including the newline; an oversized reply also retires the session and is reported immediately as an unknown outcome. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
 
 Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
 
-Each virtio-fs connection admits up to eight deferred opens and eight tool calls at once. It supports up to 1,024 open files, 64 MiB of open resource snapshots, and a separate 64 MiB for buffered tool input and output. A resource snapshot counts against the limit for each open handle, even when it shares cached bytes. The guest receives `EAGAIN` when deferred work slots are full, `EMFILE` when the open-file limit is reached, and `ENOSPC` when a byte budget is exhausted. Closing a file releases its snapshot and any unread tool output. Draining tool output also frees its buffer. `RUN` can return `ENOSPC` after the remote tool has executed if there is insufficient room to buffer its result.
+Each virtio-fs connection admits up to eight deferred opens and eight tool calls at once. It supports up to 1,024 open files, 64 MiB of open resource snapshots, and a separate 64 MiB for buffered tool input and output. A resource snapshot counts against the limit for each open handle, even when it shares cached bytes. The guest receives `EAGAIN` when deferred work slots are full, `EMFILE` when the open-file limit is reached, and `ENOSPC` when a byte budget is exhausted. Closing a file releases its snapshot and any unread tool output. Draining tool output also frees its buffer. `NEXT` can return `ENOSPC` after the remote tool has executed if there is insufficient room to buffer its result; the helper reports an unknown outcome.
 
 ## Tests
 
