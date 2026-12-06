@@ -98,7 +98,9 @@ impl TokenCommand {
     async fn refresh(&self) -> Result<Arc<str>> {
         let _refreshing = self.refreshing.lock().await;
         {
-            let mut tokens = self.tokens.lock().unwrap();
+            // Keep a token that is due for refresh but not expired: a reply to
+            // a call that was already sent may still need it while this runs.
+            let tokens = self.tokens.lock().unwrap();
             if let Some(entry) = tokens
                 .cached
                 .as_ref()
@@ -106,7 +108,6 @@ impl TokenCommand {
             {
                 return Ok(entry.token.clone());
             }
-            tokens.cached = None;
         }
         let mut child = HelperChild::spawn(self.env.command(&self.path).stdout(Stdio::piped()))?;
         let mut stdout = child.take_stdout().take(MAX_OUTPUT + 1);
@@ -174,4 +175,25 @@ fn parse(output: &[u8]) -> Option<(Arc<str>, Duration)> {
         (Arc::from(text), BARE_LIFETIME)
     };
     Some((token, lifetime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_an_unexpired_token_for_sent_calls() {
+        let command = TokenCommand::new(
+            "/nonexistent/mcpfs-credential".into(),
+            HelperEnv::new(std::iter::empty()),
+        );
+        let now = Instant::now();
+        command.tokens.lock().unwrap().cached = Some(Cached {
+            token: "old".into(),
+            expires: now + Duration::from_secs(60),
+            refresh: now,
+        });
+        assert!(command.prepare().await.is_err());
+        assert_eq!(command.cached().as_deref(), Some("old"));
+    }
 }

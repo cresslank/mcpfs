@@ -381,14 +381,7 @@ fn redact_peer_error(error: &mut ErrorData, auth: Option<&BearerToken>, carrier:
         Some(BearerToken::Command(command)) => command.recent(),
         _ => [None, None],
     };
-    let mut tokens = [
-        recent[0].as_deref().unwrap_or(carrier),
-        recent[1].as_deref().unwrap_or(""),
-    ];
-    // Replace the longer first when one token contains the other.
-    if tokens[1].len() > tokens[0].len() {
-        tokens.swap(0, 1);
-    }
+    let tokens = redaction_set(&recent, carrier);
     let message = redact_text(&error.message, &tokens);
     let mut changed = message.is_some();
     if let Some(message) = message {
@@ -400,7 +393,19 @@ fn redact_peer_error(error: &mut ErrorData, auth: Option<&BearerToken>, carrier:
     changed
 }
 
-fn redact_text(text: &str, tokens: &[&str; 2]) -> Option<String> {
+// The carrier's own token is always included: rotations during a pending
+// request can push it out of the remembered generations.
+fn redaction_set<'a>(recent: &'a [Option<Arc<str>>; 2], carrier: &'a str) -> Vec<&'a str> {
+    let mut tokens = vec![carrier];
+    tokens.extend(recent.iter().flatten().map(AsRef::as_ref));
+    tokens.retain(|token| !token.is_empty());
+    // Replace the longer first when one token contains the other.
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    tokens.dedup();
+    tokens
+}
+
+fn redact_text(text: &str, tokens: &[&str]) -> Option<String> {
     let mut replacement: Option<String> = None;
     for token in tokens.iter().copied().filter(|token| !token.is_empty()) {
         let text = replacement.as_deref().unwrap_or(text);
@@ -411,7 +416,7 @@ fn redact_text(text: &str, tokens: &[&str; 2]) -> Option<String> {
     replacement
 }
 
-fn redact_value(value: &mut Value, tokens: &[&str; 2]) -> bool {
+fn redact_value(value: &mut Value, tokens: &[&str]) -> bool {
     match value {
         Value::String(text) => match redact_text(text, tokens) {
             Some(redacted) => {
@@ -722,5 +727,25 @@ mod tests {
         bytes.observe(b"data: 1\r", 8).unwrap();
         bytes.observe(b"\n\r\ndata: 2\n", 8).unwrap();
         assert!(bytes.observe(b"x", 8).is_err());
+    }
+
+    #[test]
+    fn peer_errors_lose_a_carrier_token_that_two_rotations_replaced() {
+        let recent = [Some("third-token".into()), Some("second-token".into())];
+        let command = redaction_set(&recent, "first-token");
+        assert_eq!(command, ["second-token", "first-token", "third-token"]);
+
+        let mut error = ErrorData::internal_error(
+            "rejected first-token",
+            Some(serde_json::json!({"first-token": ["second-token third-token"]})),
+        );
+        let text = redact_text(&error.message, &command).unwrap();
+        assert!(redact_value(error.data.as_mut().unwrap(), &command));
+        assert_eq!(text, format!("rejected {REDACTED}"));
+        assert_eq!(
+            error.data.unwrap(),
+            serde_json::json!({REDACTED: [format!("{REDACTED} {REDACTED}")]})
+        );
+        assert_eq!(redaction_set(&[None, None], "only"), ["only"]);
     }
 }
