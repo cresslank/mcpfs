@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, CustomRequest,
+    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, CustomRequest, ErrorData,
     ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
     ResourceUpdatedNotificationParam, ServerNotification, ServerResult, SubscribeRequestParams,
@@ -22,9 +22,9 @@ use rmcp::transport::{
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
@@ -41,6 +41,8 @@ const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_GRACE: Duration = Duration::from_millis(750);
+pub(crate) const RETIRE_GRACE: Duration = Duration::from_millis(200);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
@@ -235,8 +237,10 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 UnsubscribeRequest::new(UnsubscribeRequestParams::new(uri.to_string()));
             let result = request(
                 &client,
+                &cache,
                 ClientRequest::UnsubscribeRequest(unsubscribe),
                 WATCH_TIMEOUT,
+                None,
             )
             .await;
             cache.invalidate(&uri);
@@ -254,8 +258,10 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
             let subscribe = SubscribeRequest::new(SubscribeRequestParams::new(uri.to_string()));
             match request(
                 &client,
+                &cache,
                 ClientRequest::SubscribeRequest(subscribe),
                 WATCH_TIMEOUT,
+                None,
             )
             .await
             {
@@ -263,13 +269,16 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                     cache.invalidate(&uri);
                     active.insert(uri);
                 }
-                Err(error @ ServiceError::Timeout { .. }) => {
-                    // A timed-out request may have succeeded on the peer.
-                    eprintln!("mcpfs: resource subscription: {error:#}");
+                Err(error @ (RequestError::Unknown(_) | RequestError::Fault(_))) => {
+                    // Without a reply, the subscription may exist on the server.
+                    eprintln!("mcpfs: resource subscription: {:#}", error.into_error());
                     return;
                 }
                 result => {
-                    let error = result.err().unwrap_or(ServiceError::UnexpectedResponse);
+                    let error = result.err().map_or_else(
+                        || ServiceError::UnexpectedResponse.into(),
+                        RequestError::into_error,
+                    );
                     eprintln!("mcpfs: resource subscription: {error:#}");
                     retry_at.insert(uri, Instant::now() + cache::TTL);
                 }
@@ -302,7 +311,7 @@ pub(crate) async fn connect(
         for name in token_envs {
             cmd.env_remove(name);
         }
-        let transport = StdioTransport::spawn(cmd)?;
+        let transport = StdioTransport::spawn(cmd, cache.fault.clone())?;
         return Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??);
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
@@ -319,7 +328,16 @@ pub(crate) async fn connect(
     config.reinit_on_expired_session = false;
     let transport =
         StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
-    Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??)
+    let mut fault = cache.fault.subscribe();
+    let service = timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??;
+    let cancellation = service.cancellation_token();
+    tokio::spawn(async move {
+        if fault.wait_for(Option::is_some).await.is_ok() {
+            sleep(RETIRE_GRACE).await;
+            cancellation.cancel();
+        }
+    });
+    Ok(service)
 }
 
 async fn list(
@@ -786,28 +804,156 @@ pub(crate) async fn catalog(
     Ok(tree)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransportFault {
+    Oversized,
+    Stalled,
+    StdioWrite,
+}
+
+impl TransportFault {
+    pub(crate) fn report(self, fault: &watch::Sender<Option<Self>>) {
+        fault.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(self);
+            true
+        });
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Oversized => "stdio reply exceeded the 16 MiB line size limit",
+            Self::Stalled => "MCP transport stalled while sending or cancelling a request",
+            Self::StdioWrite => "stdio transport failed while writing to the server",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RequestError {
+    NotSent(ServiceError),
+    Unknown(ServiceError),
+    Failed(ErrorData),
+    Fault(TransportFault),
+}
+
+impl RequestError {
+    fn output(self) -> ToolOutput {
+        match self {
+            Self::NotSent(error) => ToolOutput::diagnostic(ToolStatus::NotSent, error),
+            Self::Unknown(error) => ToolOutput::diagnostic(ToolStatus::Unknown, error),
+            Self::Fault(fault) => ToolOutput::diagnostic(ToolStatus::Unknown, fault.message()),
+            Self::Failed(error) => {
+                let mut diagnostic = json!({
+                    "message": error.message,
+                    "code": error.code.0,
+                    "outcome": "failed",
+                });
+                if let Some(data) = error.data {
+                    diagnostic["data"] = data;
+                }
+                ToolOutput {
+                    bytes: serde_json::to_vec(&json!({"error": diagnostic})).unwrap(),
+                    status: ToolStatus::Failed,
+                }
+            }
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::NotSent(error) | Self::Unknown(error) => error.into(),
+            Self::Failed(error) => ServiceError::McpError(error).into(),
+            Self::Fault(fault) => anyhow::Error::msg(fault.message()),
+        }
+    }
+}
+
 async fn request(
     client: &Client,
+    cache: &Cache,
     request: ClientRequest,
     deadline: Duration,
-) -> Result<ServerResult, ServiceError> {
-    // Let rmcp cancel timed-out requests so their HTTP POST slots can be reused.
-    client
-        .send_request_with_option(request, PeerRequestOptions::with_timeout(deadline))
-        .await?
-        .await_response()
+    released: Option<oneshot::Receiver<()>>,
+) -> Result<ServerResult, RequestError> {
+    let mut fault = cache.fault.subscribe();
+    if fault.borrow().is_some() {
+        return Err(RequestError::NotSent(ServiceError::TransportClosed));
+    }
+    let released = async {
+        match released {
+            Some(released) => {
+                let _ = released.await;
+            }
+            None => std::future::pending().await,
+        }
+        ServiceError::Cancelled {
+            reason: Some("tool file released".into()),
+        }
+    };
+    let stop_at = Instant::now() + deadline;
+    let timed_out = async {
+        sleep_until(stop_at).await;
+        ServiceError::Timeout { timeout: deadline }
+    };
+    tokio::pin!(released, timed_out);
+    let mut handle = tokio::select! {
+        biased;
+        error = &mut released => return Err(RequestError::NotSent(error)),
+        error = &mut timed_out => return Err(RequestError::NotSent(error)),
+        _ = fault.wait_for(Option::is_some) => return Err(RequestError::NotSent(ServiceError::TransportClosed)),
+        handle = client.send_request_with_option(request, PeerRequestOptions::no_options()) =>
+            handle.map_err(RequestError::NotSent)?,
+    };
+    // The handle means rmcp queued the request, not that the transport wrote it.
+    // Once queued, even a failed write can have delivered the request.
+    let error = tokio::select! {
+        biased;
+        response = &mut handle.rx => return match response {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(ServiceError::McpError(error))) => Err(RequestError::Failed(error)),
+            error => Err((*cache.fault.borrow()).map_or_else(
+                || RequestError::Unknown(match error {
+                    Ok(Err(error)) => error,
+                    _ => ServiceError::TransportClosed,
+                }),
+                RequestError::Fault,
+            )),
+        },
+        fault = fault.wait_for(Option::is_some) =>
+            return Err(RequestError::Fault(fault.unwrap().unwrap())),
+        error = &mut released => error,
+        error = &mut timed_out => error,
+    };
+    let reason = error.to_string();
+    if timeout(CANCEL_GRACE, handle.cancel(Some(reason)))
         .await
+        .is_err()
+    {
+        TransportFault::Stalled.report(&cache.fault);
+    }
+    Err(RequestError::Unknown(error))
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
-pub(crate) async fn read(client: &Client, resource: &Resource, deadline: Duration) -> Result<Data> {
+pub(crate) async fn read(
+    client: &Client,
+    cache: &Cache,
+    resource: &Resource,
+    deadline: Duration,
+) -> Result<Data> {
     let fetched = FetchTime::now();
     // The mount owns the TTL and invalidation. Refilling from the SDK's separate
     // response cache would restart a TTL on bytes fetched before a write.
     let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
-    let ServerResult::ReadResourceResult(result) = request(client, message, deadline).await? else {
+    let ServerResult::ReadResourceResult(result) = request(client, cache, message, deadline, None)
+        .await
+        .map_err(RequestError::into_error)?
+    else {
         bail!("expected a resources/read result")
     };
     let resource = resource.clone();
@@ -871,18 +1017,26 @@ fn resource_data(
 /// Perform one tool call and serialize the selected payload for the mount.
 pub(crate) async fn call(
     client: &Client,
+    cache: &Cache,
     name: &str,
     args: Map<String, Value>,
     deadline: Duration,
-) -> Result<ToolOutput> {
+    released: Option<oneshot::Receiver<()>>,
+) -> ToolOutput {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
-        return Err(ServiceError::UnexpectedResponse.into());
+    let result = match request(client, cache, message, deadline, released).await {
+        Ok(ServerResult::CallToolResult(result)) => result,
+        Ok(_) => {
+            return ToolOutput::diagnostic(ToolStatus::Unknown, ServiceError::UnexpectedResponse);
+        }
+        Err(error) => return error.output(),
     };
     tokio::task::spawn_blocking(move || {
         let (bytes, status) = if result.is_error == Some(true) {
-            (serde_json::to_vec(&result), ToolStatus::Error)
+            let mut result = serde_json::to_value(&result)?;
+            result["error"] = json!({"message": "tool returned isError", "outcome": "failed"});
+            (serde_json::to_vec(&result), ToolStatus::Failed)
         } else if let Some(value) = &result.structured_content {
             (serde_json::to_vec(value), ToolStatus::Json)
         } else if let [ContentBlock::Text(text)] = result.content.as_slice()
@@ -892,12 +1046,15 @@ pub(crate) async fn call(
         } else {
             (serde_json::to_vec(&result.content), ToolStatus::Json)
         };
-        Ok(ToolOutput {
+        Ok::<_, serde_json::Error>(ToolOutput {
             bytes: bytes?,
             status,
         })
     })
-    .await?
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result.map_err(Into::into))
+    .unwrap_or_else(|error| ToolOutput::diagnostic(ToolStatus::Unknown, error))
 }
 
 #[cfg(test)]
@@ -1003,9 +1160,15 @@ mod tests {
             .await
             .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let result = call(service.peer(), "do_stuff", Map::new(), REQUEST_TIMEOUT)
-                .await
-                .unwrap();
+            let result = call(
+                service.peer(),
+                service.service(),
+                "do_stuff",
+                Map::new(),
+                REQUEST_TIMEOUT,
+                None,
+            )
+            .await;
             assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
@@ -1112,16 +1275,23 @@ mod tests {
         let sleep =
             |seconds: Duration| Map::from_iter([("seconds".into(), seconds.as_secs_f64().into())]);
         let short = Duration::from_millis(200);
-        let Err(error) = call(service.peer(), "sleep", sleep(short * 2), short).await else {
-            panic!("expected the tool call to time out");
+        let run = |duration, deadline| {
+            call(
+                service.peer(),
+                service.service(),
+                "sleep",
+                sleep(duration),
+                deadline,
+                None,
+            )
         };
-        assert!(
-            matches!(error.downcast_ref::<ServiceError>(), Some(ServiceError::Timeout { timeout }) if *timeout == short)
+        let timed_out = run(short * 2, short).await;
+        assert_eq!(timed_out.status, ToolStatus::Unknown);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&timed_out.bytes).unwrap()["error"]["outcome"],
+            "unknown",
         );
-        let slow = REQUEST_TIMEOUT + Duration::from_secs(1);
-        let result = call(service.peer(), "sleep", sleep(slow), slow * 2)
-            .await
-            .unwrap();
+        let result = run(short * 2, short * 5).await;
         assert_eq!(result.status, ToolStatus::Json);
         service.cancel().await.unwrap();
     }
@@ -1207,21 +1377,30 @@ mod tests {
             let client = service.peer();
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
             let (result, marker) = tokio::join!(
-                call(client, "do_stuff", Map::new(), REQUEST_TIMEOUT),
+                call(
+                    client,
+                    service.service(),
+                    "do_stuff",
+                    Map::new(),
+                    REQUEST_TIMEOUT,
+                    None
+                ),
                 stalled
             );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
-            let Err(error) = result else {
-                panic!("expected the tool call to time out");
-            };
-            assert!(
-                matches!(error.downcast_ref::<ServiceError>(), Some(ServiceError::Timeout { timeout }) if *timeout == REQUEST_TIMEOUT)
-            );
+            assert_eq!(result.status, ToolStatus::Unknown);
 
             // The fixture is still holding the first POST before its headers.
-            let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT)
-                .await
-                .unwrap();
+            let result = call(
+                client,
+                service.service(),
+                "lookup",
+                Map::new(),
+                REQUEST_TIMEOUT,
+                None,
+            )
+            .await;
+            assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
@@ -1339,7 +1518,7 @@ mod tests {
                     panic!("expected a skill file");
                 };
                 assert!(
-                    read(client, resource, REQUEST_TIMEOUT)
+                    read(client, service.service(), resource, REQUEST_TIMEOUT)
                         .await
                         .unwrap_err()
                         .to_string()
@@ -1447,7 +1626,7 @@ mod tests {
                 let Kind::Resource(resource) = &node.entry.kind else {
                     panic!("expected a skill file")
                 };
-                let data = read(service.peer(), resource, REQUEST_TIMEOUT).await;
+                let data = read(service.peer(), service.service(), resource, REQUEST_TIMEOUT).await;
                 if mode == "--corrupt" {
                     assert!(data.err().unwrap().to_string().contains("digest mismatch"));
                 } else {

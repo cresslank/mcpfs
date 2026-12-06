@@ -16,7 +16,7 @@ use fuse_backend_rs::abi::fuse_abi::{
     IoctlFlags, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn,
     SetattrIn,
 };
-use mcpfs_ioctl::{APPEND, FRAME, NEXT, RUN, RUN_SUCCEEDED};
+use mcpfs_ioctl::{APPEND, FRAME, NEXT, RESULT_JSON, RUN};
 use vhost::vhost_user::message::{
     VhostUserHeaderFlag, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
 };
@@ -592,29 +592,22 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         cmd: RUN,
         ..Default::default()
     };
-    let mut held = vec![None];
     // This is the flag combination Linux sets for an x32 tool helper.
     let compat_run = IoctlIn {
         flags: (IoctlFlags::IOCTL_COMPAT | IoctlFlags::IOCTL_32BIT | IoctlFlags::IOCTL_COMPAT_X32)
             .bits(),
         ..run
     };
-    held.push(Some(guest.submit(
-        1,
-        Opcode::Ioctl,
-        tool.nodeid,
-        compat_run.as_slice(),
-    )?));
-    for slot in 2..=8 {
+    let pending = guest.submit(1, Opcode::Ioctl, tool.nodeid, compat_run.as_slice())?;
+    let (slot, reply) = guest.requests.receive(&guest.memory)?;
+    let reply = Guest::decode_reply(pending, slot, reply)?;
+    assert_eq!(decode::<IoctlOut>(&reply)?.result, 0);
+    let mut held = vec![fh];
+    for _ in 2..=8 {
         let handle = guest.open(Opcode::Open, tool.nodeid)?;
         guest.ioctl(tool.nodeid, handle, APPEND, &frame, 0)?;
-        let request = IoctlIn { fh: handle, ..run };
-        held.push(Some(guest.submit(
-            slot,
-            Opcode::Ioctl,
-            tool.nodeid,
-            request.as_slice(),
-        )?));
+        assert_eq!(guest.ioctl(tool.nodeid, handle, RUN, &[], 0)?.0, 0);
+        held.push(handle);
     }
     let waiting = guest.open(Opcode::Open, tool.nodeid)?;
     guest.ioctl(tool.nodeid, waiting, APPEND, &frame, 0)?;
@@ -641,26 +634,35 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
     );
     guest.release(Opcode::Release, resource, resource_handle)?;
     std::fs::File::create(directory.path().join("release"))?;
-    for _ in 1..held.len() {
-        let (slot, reply) = guest.requests.receive(&guest.memory)?;
-        let pending = held[usize::from(slot)]
-            .take()
-            .context("unexpected tool completion")?;
-        let reply = Guest::decode_reply(pending, slot, reply)?;
-        assert_eq!(decode::<IoctlOut>(&reply)?.result, RUN_SUCCEEDED);
+    let mut next = |handle| -> Result<(i32, Vec<u8>)> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match guest.ioctl(tool.nodeid, handle, NEXT, &[], FRAME) {
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error)
+                        == Some(libc::EAGAIN) =>
+                {
+                    ensure!(Instant::now() < deadline, "tool result did not arrive");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    };
+    for handle in held.into_iter().skip(1) {
+        assert_eq!(next(handle)?.0, RESULT_JSON);
     }
-    assert_eq!(
-        guest.ioctl(tool.nodeid, waiting, RUN, &[], 0)?.0,
-        RUN_SUCCEEDED
-    );
-    let (status, frame) = guest.ioctl(tool.nodeid, fh, NEXT, &[], FRAME)?;
-    assert_eq!(status, 0);
+    let (status, frame) = next(fh)?;
+    assert_eq!(status, RESULT_JSON);
     assert_eq!(frame.len(), FRAME);
     let length = u32::from_le_bytes(frame[..4].try_into()?) as usize;
     assert_eq!(&frame[4..4 + length], args);
     let (_, end) = guest.ioctl(tool.nodeid, fh, NEXT, &[], FRAME)?;
     assert_eq!(&end[..4], [0; 4]);
     guest.release(Opcode::Release, tool.nodeid, fh)?;
+    assert_eq!(guest.ioctl(tool.nodeid, waiting, RUN, &[], 0)?.0, 0);
     assert!(guest.send(Opcode::Destroy, 0, &[])?.is_empty());
     drop(guest);
     daemon.wait_for_disconnect()?;

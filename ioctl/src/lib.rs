@@ -5,11 +5,12 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::{FsError, MAX_TOOL_INPUT, ToolStatus, Vfs};
+use anyhow::{Context, Result};
+use mcpfs_vfs::{FsError, MAX_TOOL_INPUT, ToolOutput, ToolStatus, Vfs};
 use serde_json::Value;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 pub const FRAME: usize = 4096;
 const HEADER: usize = 4;
@@ -17,11 +18,21 @@ const PAYLOAD: usize = FRAME - HEADER;
 pub const APPEND: u32 = nix::request_code_write!(b'M', 0x70, FRAME) as u32;
 pub const RUN: u32 = nix::request_code_none!(b'M', 0x71) as u32;
 pub const NEXT: u32 = nix::request_code_read!(b'M', 0x72, FRAME) as u32;
-// A zero RUN result comes from a daemon that does not report tool status.
-pub const RUN_SUCCEEDED: i32 = 1;
-pub const RUN_FAILED: i32 = 2;
-// NEXT still returns compact JSON. Decode the string before printing it.
-pub const RUN_TEXT: i32 = 3;
+pub const RESULT_JSON: i32 = 1;
+pub const RESULT_FAILED: i32 = 2;
+pub const RESULT_TEXT: i32 = 3;
+pub const RESULT_UNKNOWN: i32 = 4;
+pub const RESULT_NOT_SENT: i32 = 5;
+
+fn result_status(status: ToolStatus) -> i32 {
+    match status {
+        ToolStatus::Json => RESULT_JSON,
+        ToolStatus::Failed => RESULT_FAILED,
+        ToolStatus::Text => RESULT_TEXT,
+        ToolStatus::Unknown => RESULT_UNKNOWN,
+        ToolStatus::NotSent => RESULT_NOT_SENT,
+    }
+}
 
 pub fn errno(error: FsError) -> i32 {
     match error {
@@ -115,12 +126,16 @@ impl BufferedInput {
 #[derive(Debug)]
 enum Call {
     Input(BufferedInput),
-    Running,
+    Running {
+        _release: oneshot::Sender<()>,
+    },
     Output {
         bytes: Vec<u8>,
         offset: usize,
+        status: i32,
         _permit: Option<OwnedSemaphorePermit>,
     },
+    Fault(i32),
     Done,
 }
 
@@ -132,31 +147,42 @@ impl Call {
         input.append(payload(data)?, budget)
     }
 
-    fn begin(&mut self) -> Result<BufferedInput, i32> {
+    fn begin(&mut self) -> Result<(BufferedInput, oneshot::Receiver<()>), i32> {
         let Self::Input(input) = self else {
             return Err(libc::EALREADY);
         };
         let bytes = std::mem::take(input);
-        *self = Self::Running;
-        Ok(bytes)
+        let (release, released) = oneshot::channel();
+        *self = Self::Running { _release: release };
+        Ok((bytes, released))
     }
 
-    fn finish(&mut self, bytes: Vec<u8>, budget: &ByteBudget) -> Result<(), i32> {
-        // The remote call has already run, even if there is no room for its output.
-        *self = Self::Done;
-        let permit = budget.reserve(bytes.capacity())?;
-        *self = Self::Output {
-            bytes,
-            offset: 0,
-            _permit: permit,
+    fn finish(&mut self, result: ToolOutput, budget: &ByteBudget) {
+        if !matches!(self, Self::Running { .. }) {
+            // RELEASE beat the result. Do not retain unreachable output.
+            return;
+        }
+        *self = match budget.reserve(result.bytes.capacity()) {
+            Ok(permit) => Self::Output {
+                bytes: result.bytes,
+                offset: 0,
+                status: result_status(result.status),
+                _permit: permit,
+            },
+            Err(error) => Self::Fault(error),
         };
-        Ok(())
     }
 
-    fn next(&mut self) -> Result<Vec<u8>, i32> {
-        let (bytes, offset) = match self {
-            Self::Output { bytes, offset, .. } => (bytes, offset),
-            Self::Done => return Ok(vec![0; FRAME]),
+    fn next(&mut self) -> Result<(i32, Vec<u8>), i32> {
+        let (bytes, offset, status) = match self {
+            Self::Output {
+                bytes,
+                offset,
+                status,
+                ..
+            } => (bytes, offset, *status),
+            Self::Done => return Ok((0, vec![0; FRAME])),
+            Self::Fault(error) => return Err(*error),
             _ => return Err(libc::EAGAIN),
         };
         let end = (*offset + PAYLOAD).min(bytes.len());
@@ -167,7 +193,7 @@ impl Call {
         } else {
             *offset = end;
         }
-        Ok(result)
+        Ok((status, result))
     }
 }
 
@@ -179,7 +205,7 @@ pub struct Ioctls {
 }
 
 pub enum Prepared {
-    Reply(Vec<u8>),
+    Reply(i32, Vec<u8>),
     Run(Run),
 }
 
@@ -187,6 +213,7 @@ pub struct Run {
     ino: u64,
     fh: u64,
     input: BufferedInput,
+    released: oneshot::Receiver<()>,
     state: Arc<Mutex<Call>>,
     budget: ByteBudget,
 }
@@ -202,13 +229,16 @@ impl Ioctls {
     pub fn clear(&self, vfs: &Vfs) {
         let mut calls = self.calls.lock().unwrap();
         vfs.clear_handles();
-        calls.clear();
+        for (_, call) in calls.drain() {
+            *call.lock().unwrap() = Call::Done;
+        }
     }
 
     pub fn release(&self, vfs: &Vfs, ino: u64, fh: u64) {
-        if vfs.release(ino, fh) {
-            let call = self.calls.lock().unwrap().remove(&fh);
-            drop(call);
+        if vfs.release(ino, fh)
+            && let Some(call) = self.calls.lock().unwrap().remove(&fh)
+        {
+            *call.lock().unwrap() = Call::Done;
         }
     }
 
@@ -234,21 +264,23 @@ impl Ioctls {
         match cmd {
             APPEND if input.len() == FRAME && output == 0 => {
                 call.append(input, &self.budget)?;
-                Ok(Prepared::Reply(Vec::new()))
+                Ok(Prepared::Reply(0, Vec::new()))
             }
             RUN if input.is_empty() && output == 0 => {
-                let input = call.begin()?;
+                let (input, released) = call.begin()?;
                 drop(call);
                 Ok(Prepared::Run(Run {
                     ino,
                     fh,
                     input,
+                    released,
                     state,
                     budget: self.budget.clone(),
                 }))
             }
             NEXT if input.is_empty() && output as usize == FRAME => {
-                Ok(Prepared::Reply(call.next()?))
+                let (status, bytes) = call.next()?;
+                Ok(Prepared::Reply(status, bytes))
             }
             _ => Err(libc::ENOTTY),
         }
@@ -256,36 +288,31 @@ impl Ioctls {
 }
 
 impl Run {
-    pub async fn execute(self, vfs: &Vfs) -> Result<i32, i32> {
+    pub async fn execute(self, vfs: &Vfs) {
         let Self {
             ino,
             fh,
             input,
+            released,
             state,
             budget,
         } = self;
-        let parsed = tokio::task::spawn_blocking(move || {
-            serde_json::from_slice(input.as_slice()).map_err(|_| input)
-        });
-        let arguments = match parsed.await {
-            Ok(Ok(arguments)) => arguments,
-            Ok(Err(input)) => {
-                *state.lock().unwrap() = Call::Input(input);
-                return Err(libc::EINVAL);
-            }
+        let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice(input.as_slice()));
+        let result = match parsed.await {
+            Ok(Ok(arguments)) => vfs
+                .invoke(ino, fh, arguments, released)
+                .await
+                .map_err(errno),
+            Ok(Err(_)) => Err(libc::EINVAL),
             Err(error) => {
-                *state.lock().unwrap() = Call::Input(BufferedInput::default());
                 eprintln!("mcpfs: decoding tool arguments: {error}");
-                return Err(libc::EIO);
+                Err(libc::EIO)
             }
-        };
-        let result = vfs.invoke(ino, fh, arguments).await.map_err(errno)?;
-        state.lock().unwrap().finish(result.bytes, &budget)?;
-        Ok(match result.status {
-            ToolStatus::Json => RUN_SUCCEEDED,
-            ToolStatus::Error => RUN_FAILED,
-            ToolStatus::Text => RUN_TEXT,
-        })
+        }
+        .unwrap_or_else(|error| {
+            ToolOutput::diagnostic(ToolStatus::NotSent, io::Error::from_raw_os_error(error))
+        });
+        state.lock().unwrap().finish(result, &budget);
     }
 }
 
@@ -301,20 +328,54 @@ fn ioctl(file: &File, cmd: u32, frame: Option<&mut [u8; FRAME]>) -> io::Result<i
 }
 
 /// Send one JSON object over the script's own fd and read the complete result and status.
-fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
-    let file = File::open(path).context("opening mounted tool")?;
+fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32), ToolOutput> {
+    let problem =
+        |status, action, error| ToolOutput::diagnostic(status, format!("{action}: {error}"));
+    let file = File::open(path)
+        .map_err(|error| problem(ToolStatus::NotSent, "opening mounted tool", error))?;
     for chunk in input.chunks(PAYLOAD) {
-        ioctl(&file, APPEND, Some(&mut frame(chunk))).context("appending ioctl arguments")?;
+        ioctl(&file, APPEND, Some(&mut frame(chunk)))
+            .map_err(|error| problem(ToolStatus::NotSent, "appending ioctl arguments", error))?;
     }
-    let status = ioctl(&file, RUN, None).context("invoking mounted tool")?;
+    ioctl(&file, RUN, None).map_err(|error| {
+        let status = match error.raw_os_error() {
+            Some(
+                libc::EAGAIN
+                | libc::ENOSPC
+                | libc::EALREADY
+                | libc::EINVAL
+                | libc::ENOTTY
+                | libc::EBADF,
+            ) => ToolStatus::NotSent,
+            _ => ToolStatus::Unknown,
+        };
+        problem(status, "starting mounted tool", error)
+    })?;
+    let mut status = 0;
     let mut bytes = Vec::new();
+    let mut delay = Duration::from_millis(1);
     loop {
         let mut buf = [0; FRAME];
-        ioctl(&file, NEXT, Some(&mut buf)).context("reading ioctl result")?;
-        let chunk = payload(&buf).map_err(io::Error::from_raw_os_error)?;
+        let result = match ioctl(&file, NEXT, Some(&mut buf)) {
+            Ok(result) => result,
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+                continue;
+            }
+            Err(error) => return Err(problem(ToolStatus::Unknown, "reading ioctl result", error)),
+        };
+        let chunk = payload(&buf).map_err(|error| {
+            problem(
+                ToolStatus::Unknown,
+                "decoding ioctl result frame",
+                io::Error::from_raw_os_error(error),
+            )
+        })?;
         if chunk.is_empty() {
             break;
         }
+        status = result;
         bytes.extend_from_slice(chunk);
     }
     Ok((bytes, status))
@@ -332,47 +393,48 @@ impl std::fmt::Display for ToolInputError {
 
 impl std::error::Error for ToolInputError {}
 
-pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
+pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<u8> {
     let (pretty, args) = match args {
         [flag, args @ ..] if flag == "--pretty" => (true, args),
         _ => (false, args),
     };
     let input = mcpfs_vfs::tool_input(args).context(ToolInputError)?;
-    let (bytes, status) = invoke(file, &input)?;
-    write_result(&bytes, pretty, status, io::stdout().lock())
+    let (bytes, status) = match invoke(file, &input) {
+        Ok(result) => result,
+        Err(result) => (result.bytes, result_status(result.status)),
+    };
+    match write_result(&bytes, pretty, status, io::stdout().lock()) {
+        Ok(exit) => Ok(exit),
+        Err(error) => {
+            eprintln!("mcpfs: delivering tool result: {error:#}");
+            Ok(if status == RESULT_NOT_SENT { 4 } else { 3 })
+        }
+    }
 }
 
-fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write) -> Result<bool> {
-    if status == RUN_TEXT {
+fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write) -> Result<u8> {
+    if status == RESULT_TEXT {
         let text: String = serde_json::from_slice(bytes).context("invalid text tool result")?;
         out.write_all(text.as_bytes())?;
         out.flush()?;
-        return Ok(true);
+        return Ok(0);
     }
-    let success = match status {
-        RUN_SUCCEEDED => Some(true),
-        RUN_FAILED => Some(false),
-        _ => None,
+    let exit = match status {
+        RESULT_JSON => 0,
+        RESULT_FAILED => 1,
+        RESULT_UNKNOWN => 3,
+        RESULT_NOT_SENT => 4,
+        _ => anyhow::bail!("invalid ioctl result status {status}"),
     };
-    if let (false, Some(success)) = (pretty, success) {
-        // A daemon that reports status has already serialized compact JSON.
-        out.write_all(bytes)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
-        return Ok(success);
-    }
-    let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
-    if success.is_none() {
-        ensure!(result.is_object(), "expected a result object");
-    }
     if pretty {
+        let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
         serde_json::to_writer_pretty(&mut out, &result)?;
     } else {
-        serde_json::to_writer(&mut out, &result)?;
+        out.write_all(bytes)?;
     }
     out.write_all(b"\n")?;
     out.flush()?;
-    Ok(success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none()))
+    Ok(exit)
 }
 
 #[cfg(test)]
@@ -394,9 +456,9 @@ mod tests {
         }
 
         for (input, pretty, status) in [
-            (br#""short text""#.as_slice(), false, RUN_TEXT),
-            (b"{}", false, RUN_SUCCEEDED),
-            (b"{}", true, RUN_SUCCEEDED),
+            (br#""short text""#.as_slice(), false, RESULT_TEXT),
+            (b"{}", false, RESULT_JSON),
+            (b"{}", true, RESULT_JSON),
         ] {
             let output = io::BufWriter::new(BrokenPipe);
             let result = write_result(input, pretty, status, output).unwrap_err();
@@ -416,7 +478,10 @@ mod tests {
         ];
         for &(pretty, expected) in cases {
             let mut output = Vec::new();
-            assert!(write_result(input, pretty, RUN_SUCCEEDED, &mut output).unwrap());
+            assert_eq!(
+                write_result(input, pretty, RESULT_JSON, &mut output).unwrap(),
+                0
+            );
             assert_eq!(output, expected);
         }
     }
@@ -425,7 +490,10 @@ mod tests {
     fn compact_daemon_output_preserves_bytes_and_status() {
         let input = br#"{"resultType":"complete","content":[],"isError":true}"#;
         let mut output = Vec::new();
-        assert!(!write_result(input, false, RUN_FAILED, &mut output).unwrap());
+        assert_eq!(
+            write_result(input, false, RESULT_FAILED, &mut output).unwrap(),
+            1
+        );
         assert_eq!(output.strip_suffix(b"\n"), Some(input.as_slice()));
     }
 
@@ -437,14 +505,20 @@ mod tests {
         assert!(call.append(&[0xff; FRAME], &budget).is_err());
         call.append(&frame(b"{"), &budget).unwrap();
         call.append(&frame(b"}"), &budget).unwrap();
-        assert_eq!(call.begin().unwrap().as_slice(), b"{}");
+        assert_eq!(call.begin().unwrap().0.as_slice(), b"{}");
         assert!(matches!(call.begin(), Err(libc::EALREADY)));
         assert_eq!(call.append(&frame(b"x"), &budget), Err(libc::EALREADY));
         let expected = vec![0xab; FRAME * 3];
-        call.finish(expected.clone(), &budget).unwrap();
+        call.finish(
+            ToolOutput {
+                bytes: expected.clone(),
+                status: ToolStatus::Json,
+            },
+            &budget,
+        );
         let mut bytes = Vec::new();
         loop {
-            let buf = call.next().unwrap();
+            let (_, buf) = call.next().unwrap();
             let chunk = payload(&buf).unwrap();
             if chunk.is_empty() {
                 break;
@@ -468,24 +542,39 @@ mod tests {
         assert_eq!(first.append(&frame(b"two"), &budget), Err(libc::ENOSPC));
         drop(running_input);
         first.append(&frame(b"two"), &budget).unwrap();
-        assert_eq!(first.begin().unwrap().as_slice(), b"one two");
+        assert_eq!(first.begin().unwrap().0.as_slice(), b"one two");
     }
 
     #[test]
     fn last_output_frame_releases_the_budget_before_close() {
         let budget = Ioctls::with_byte_limit(PAYLOAD + 1).budget;
-        let mut first = Call::Running;
-        first.finish(vec![1; PAYLOAD + 1], &budget).unwrap();
+        let mut first = Call::Input(BufferedInput::default());
+        first.begin().unwrap();
+        first.finish(
+            ToolOutput {
+                bytes: vec![1; PAYLOAD + 1],
+                status: ToolStatus::Json,
+            },
+            &budget,
+        );
         let mut second = Call::Input(BufferedInput::default());
         assert_eq!(second.append(&frame(b"x"), &budget), Err(libc::ENOSPC));
-        assert_eq!(payload(&first.next().unwrap()).unwrap().len(), PAYLOAD);
-        let mut completed_call = Call::Running;
-        assert_eq!(completed_call.finish(vec![1], &budget), Err(libc::ENOSPC));
+        assert_eq!(payload(&first.next().unwrap().1).unwrap().len(), PAYLOAD);
+        let mut completed_call = Call::Input(BufferedInput::default());
+        completed_call.begin().unwrap();
+        completed_call.finish(
+            ToolOutput {
+                bytes: vec![1],
+                status: ToolStatus::Json,
+            },
+            &budget,
+        );
+        assert!(matches!(completed_call.next(), Err(libc::ENOSPC)));
         assert!(matches!(completed_call.begin(), Err(libc::EALREADY)));
 
-        assert_eq!(payload(&first.next().unwrap()).unwrap(), &[1]);
+        assert_eq!(payload(&first.next().unwrap().1).unwrap(), &[1]);
         second.append(&frame(b"x"), &budget).unwrap();
-        assert!(payload(&first.next().unwrap()).unwrap().is_empty());
+        assert!(payload(&first.next().unwrap().1).unwrap().is_empty());
         assert!(matches!(first.begin(), Err(libc::EALREADY)));
     }
 }
