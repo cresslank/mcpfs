@@ -25,7 +25,11 @@ fn descriptor() -> Value {
 
 // Capture the argv that the generated script would exec. The kernel test uses the real helper.
 fn shell(desc: &Value, args: &[&str]) -> Output {
-    let script = script(Path::new("/a b/c'd"), desc["name"].as_str().unwrap(), desc);
+    let script = script(
+        &ScriptPaths::guest("/a b/c'd".into()),
+        desc["name"].as_str().unwrap(),
+        desc,
+    );
     shell_script(&script, args)
 }
 
@@ -147,9 +151,27 @@ fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
 }
 
 #[test]
+fn synopsis_shows_named_input_for_an_optional_argument_object() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({"type": "object"});
+    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    assert!(help.contains("choose [--pretty]\n"));
+    assert!(help.contains("choose [--pretty] TOOL_OPTIONS"));
+    assert_eq!(
+        arguments(&desc, &["--label=meeting"]).unwrap(),
+        json!({"label": "meeting"})
+    );
+}
+
+#[test]
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
-    let source = String::from_utf8(script(Path::new("/driver"), "choose", &desc)).unwrap();
+    let source = String::from_utf8(script(
+        &ScriptPaths::guest("/driver".into()),
+        "choose",
+        &desc,
+    ))
+    .unwrap();
     let (header, logic) = source
         .split_once("\n\n# --- Executable logic ---\n")
         .unwrap();
@@ -241,6 +263,21 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
 }
 
 #[test]
+fn an_empty_object_can_satisfy_optional_extra_fields_and_zero_minimum() {
+    for schema in [
+        json!({"type": "object", "additionalProperties": {"type": "string"}}),
+        json!({"type": "object", "minProperties": 0, "maxProperties": 3}),
+    ] {
+        let mut desc = descriptor();
+        desc["inputSchema"] = schema;
+        let output = shell(&desc, &[]);
+        assert!(output.status.success());
+        let words = String::from_utf8(output.stdout).unwrap();
+        assert!(words.ends_with("--stdin-or-empty\0"), "{words:?}");
+    }
+}
+
+#[test]
 fn recursive_references_require_explicit_json() {
     let desc = json!({"name":"example", "inputSchema":{
         "type":"object", "$defs":{"loop":{"$ref":"#/$defs/loop"}},
@@ -255,6 +292,22 @@ fn recursive_references_require_explicit_json() {
             .unwrap_err()
             .to_string()
             .contains("Pass a JSON object")
+    );
+}
+
+#[test]
+fn local_schema_references_decode_percent_escaped_fragments() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({
+        "type": "object",
+        "$defs": {"display label": {"type": "string"}},
+        "properties": {
+            "label": {"$ref": "#/$defs/display%20label"}
+        }
+    });
+    assert_eq!(
+        arguments(&desc, &["--label=001"]).unwrap(),
+        json!({"label": "001"})
     );
 }
 
@@ -357,8 +410,15 @@ fn malformed_options_cannot_turn_into_another_argument() {
 fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
     let mut desc = descriptor();
     desc["description"] = json!("Choose café.\n\nChoose a size.");
-    let generate =
-        |limit| script_with_limits(Path::new("/a b/c'd"), "choose", &desc, limit, OPTION_LIMIT);
+    let generate = |limit| {
+        script_with_limits(
+            &ScriptPaths::guest("/a b/c'd".into()),
+            "choose",
+            &desc,
+            limit,
+            OPTION_LIMIT,
+        )
+    };
     let normal = generate(HELP_LIMIT);
     let header = std::str::from_utf8(&normal)
         .unwrap()
@@ -387,8 +447,15 @@ fn option_limit_counts_escaped_bytes_and_falls_back_to_explicit_json() {
     let desc = json!({"inputSchema": {"type":"object", "properties": {
         "name's": {"type":"string"}, "quantity": {"type":"integer"}
     }}});
-    let generate =
-        |limit| script_with_limits(Path::new("/a b/c'd"), "choose", &desc, HELP_LIMIT, limit);
+    let generate = |limit| {
+        script_with_limits(
+            &ScriptPaths::guest("/a b/c'd".into()),
+            "choose",
+            &desc,
+            HELP_LIMIT,
+            limit,
+        )
+    };
     let normal = generate(OPTION_LIMIT);
     let script = std::str::from_utf8(&normal).unwrap();
     let (_, cases) = script.split_once("  case \"$1\" in\n").unwrap();
@@ -424,4 +491,44 @@ fn option_analysis_skips_descriptive_text_and_stops_at_its_work_budget() {
     let options = help::option_types(&schema, 16).unwrap();
     assert_eq!(options.fields["count"], "integer");
     assert!(help::option_types(&schema, 4).is_none());
+}
+
+#[test]
+fn local_bash_uses_an_absolute_shebang_safe_bash_from_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("mcpfs-bash-{}", std::process::id()));
+    let usable = root.join("usable");
+    let spaced = root.join("with space");
+    let plain = root.join("not-executable");
+    for (dir, mode) in [(&usable, 0o755), (&spaced, 0o755), (&plain, 0o644)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("bash"), "").unwrap();
+        std::fs::set_permissions(dir.join("bash"), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let missing = root.join("missing/bash");
+    let search = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+    let all = search(&[Path::new("relative"), &plain, &spaced, &usable]);
+    assert_eq!(local_bash(&missing, Some(&all)), usable.join("bash"));
+    assert_eq!(
+        local_bash(&plain.join("bash"), Some(&all)),
+        plain.join("bash")
+    );
+    assert_eq!(
+        local_bash(&missing, Some(&search(&[&plain, &spaced]))),
+        missing
+    );
+    assert_eq!(local_bash(&missing, None), missing);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let paths = ScriptPaths {
+        helper: "/driver".into(),
+        bash: "/nix/store/abc-bash/bin/bash".into(),
+    };
+    let source = script(
+        &paths,
+        "choose",
+        &json!({"inputSchema": {"type": "object"}}),
+    );
+    assert!(source.starts_with(b"#!/nix/store/abc-bash/bin/bash\n# NAME\n"));
 }

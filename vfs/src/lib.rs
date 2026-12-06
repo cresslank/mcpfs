@@ -13,7 +13,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -26,7 +25,7 @@ use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::run as search_script;
 pub use session::{Server, Sessions, parse_mount};
-pub use tool::input as tool_input;
+pub use tool::{ScriptPaths, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
@@ -161,6 +160,9 @@ impl Handles {
                 };
             }
             resource.modified = if unchanged {
+                if resource.mime.is_none() {
+                    resource.mime = previous.mime.clone();
+                }
                 previous.modified
             } else {
                 resource
@@ -188,6 +190,7 @@ impl Handles {
 struct Backend {
     client: mcp::Client,
     cache: Cache,
+    request_timeout: Duration,
 }
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
@@ -201,10 +204,10 @@ pub struct Vfs {
 }
 
 impl Vfs {
-    /// Discover the namespace, embed the helper path and apply any open-file limits.
+    /// Discover the namespace, embed the script paths and apply any open-file limits.
     pub async fn connect(
         servers: Vec<Server>,
-        helper: &Path,
+        scripts: &ScriptPaths,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
         let open_budget = if let Some(limits) = limits {
@@ -220,13 +223,17 @@ impl Vfs {
         } else {
             None
         };
-        let (tree, sessions) = session::start_servers(servers, helper).await?;
+        // Sessions keep the order of the servers they were started from.
+        let timeouts: Vec<_> = servers.iter().map(Server::request_timeout).collect();
+        let (tree, sessions) = session::start_servers(servers, scripts).await?;
         let backends = sessions
             .0
             .iter()
-            .map(|service| Backend {
+            .zip(timeouts)
+            .map(|(service, request_timeout)| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
+                request_timeout,
             })
             .collect();
         let vfs = Self {
@@ -342,7 +349,7 @@ impl Vfs {
                 let backend = &self.backends[node.server];
                 let data = backend
                     .cache
-                    .read(&backend.client, resource)
+                    .read(&backend.client, resource, backend.request_timeout)
                     .await
                     .map_err(|e| {
                         eprintln!("mcpfs: resources/read: {e:#}");
@@ -495,7 +502,13 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let result = mcp::call(
+            &backend.client,
+            &tool.name,
+            arguments,
+            backend.request_timeout,
+        )
+        .await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {
@@ -510,6 +523,42 @@ mod tests {
     use std::time::{Instant, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn unchanged_resource_keeps_last_supplied_mime() {
+        let started = Instant::now();
+        let resource = |ordinal: u64, byte, mime: Option<&str>| {
+            let age = Duration::from_secs(ordinal);
+            ObservedResource {
+                size: 1,
+                mime: mime.map(str::to_owned),
+                digest: [byte; 32],
+                fetched: FetchTime {
+                    started: started + age,
+                    timestamp: UNIX_EPOCH + age,
+                },
+                modified: UNIX_EPOCH,
+            }
+        };
+        let mut handles = Handles::default();
+        let ino = ROOT + 1;
+
+        handles.observe(ino, resource(0, 1, Some("text/plain")), true);
+        let retained_mime_bytes = handles.observed_mime_bytes;
+        handles.observe(ino, resource(1, 1, None), true);
+        assert_eq!(handles.observed[&ino].mime.as_deref(), Some("text/plain"));
+        assert_eq!(handles.observed_mime_bytes, retained_mime_bytes);
+
+        handles.observe(ino, resource(2, 1, Some("text/markdown")), true);
+        assert_eq!(
+            handles.observed[&ino].mime.as_deref(),
+            Some("text/markdown")
+        );
+
+        handles.observe(ino, resource(3, 2, None), true);
+        assert!(handles.observed[&ino].mime.is_none());
+        assert_eq!(handles.observed_mime_bytes, 0);
+    }
 
     #[test]
     fn older_fetch_cannot_rollback_resource_attributes() {

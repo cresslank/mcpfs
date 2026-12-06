@@ -2,11 +2,13 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::tool::ScriptPaths;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -16,6 +18,7 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    request_timeout: Option<Duration>,
     command: Vec<OsString>,
 }
 
@@ -28,6 +31,7 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            request_timeout: None,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -55,6 +59,19 @@ impl Server {
                     server.token_env = Some(env.into());
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--request-timeout" => {
+                    ensure!(
+                        server.request_timeout.is_none(),
+                        "duplicate --request-timeout"
+                    );
+                    let seconds = value
+                        .to_str()
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .filter(|&seconds| seconds > 0)
+                        .context("--request-timeout expects a positive number of seconds")?;
+                    server.request_timeout = Some(Duration::from_secs(seconds.into()));
+                    options = tail;
+                }
                 [flag, command @ ..] if flag == command_flag => {
                     ensure!(
                         !command.is_empty() || server.name.is_none(),
@@ -66,20 +83,22 @@ impl Server {
                 _ => bail!("expected MCP server options"),
             }
         }
-        if server.name.is_some() {
-            if server.uri == "stdio://" {
-                ensure!(
-                    !server.command.is_empty(),
-                    "stdio:// requires --command PROGRAM [ARGS...]"
-                );
-            } else {
-                ensure!(
-                    server.command.is_empty(),
-                    "--command is only valid for stdio://"
-                );
-            }
+        if server.uri == "stdio://" {
+            ensure!(
+                !server.command.is_empty(),
+                "stdio:// requires {command_flag} PROGRAM [ARGS...]"
+            );
+        } else {
+            ensure!(
+                server.command.is_empty(),
+                "{command_flag} is only valid for stdio://"
+            );
         }
         Ok(server)
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout.unwrap_or(mcp::REQUEST_TIMEOUT)
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
@@ -132,7 +151,7 @@ async fn start_server(
     token: Option<String>,
     token_envs: &[String],
     mut cancelled: watch::Receiver<()>,
-    helper: &Path,
+    scripts: &ScriptPaths,
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
@@ -149,7 +168,7 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(service.peer(), &server.resources, scripts, paths),
         )
         .await?
     };
@@ -190,7 +209,7 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
 
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
-    helper: &Path,
+    scripts: &ScriptPaths,
 ) -> Result<(tree::Tree, Sessions)> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
@@ -198,7 +217,7 @@ pub(crate) async fn start_servers(
         "multiple MCP servers require names"
     );
     let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
-    let helper: Arc<Path> = Arc::from(helper);
+    let scripts = Arc::new(scripts.clone());
     let tokens: Vec<_> = servers
         .iter()
         .map(Server::bearer_token)
@@ -214,11 +233,11 @@ pub(crate) async fn start_servers(
     {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
-        let helper = helper.clone();
+        let scripts = scripts.clone();
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &helper, paths).await,
+                start_server(server, token, &token_envs, cancelled, &scripts, paths).await,
             )
         });
     }
@@ -264,7 +283,7 @@ pub(crate) async fn start_servers(
         )
     };
     let tree = tree.and_then(|mut tree| {
-        tree.add_search(&helper)?;
+        tree.add_search(&scripts)?;
         Ok(tree)
     });
     match tree {
@@ -304,7 +323,7 @@ mod tests {
         let (_, servers) = parse_mount(&args).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            start_servers(servers, Path::new("mcpfs")),
+            start_servers(servers, &ScriptPaths::guest("mcpfs".into())),
         )
         .await
         .expect("failure should cancel the unresponsive peer")
@@ -367,6 +386,77 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn request_timeout_is_scoped_to_its_server() {
+        let args = [
+            "/mount",
+            "--server",
+            "slow",
+            "https://example.com/mcp",
+            "--request-timeout",
+            "120",
+            "--server",
+            "fast",
+            "https://example.com/mcp",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(servers[0].request_timeout(), Duration::from_secs(120));
+        assert_eq!(servers[1].request_timeout(), mcp::REQUEST_TIMEOUT);
+
+        let args = [
+            "stdio://",
+            "/mount",
+            "--request-timeout",
+            "30",
+            "--",
+            "fixture",
+        ];
+        let (_, servers) = parse_mount(&args.map(OsString::from)).unwrap();
+        assert_eq!(servers[0].request_timeout(), Duration::from_secs(30));
+        assert_eq!(servers[0].command, ["fixture"]);
+
+        for value in ["0", "-1", "1.5", "", "seconds", "4294967296"] {
+            let args = [
+                "https://example.com/mcp",
+                "/mount",
+                "--request-timeout",
+                value,
+            ];
+            let error = parse_mount(&args.map(OsString::from)).err().unwrap();
+            assert!(
+                error.to_string().contains("positive number of seconds"),
+                "{value}"
+            );
+        }
+        let args = [
+            "https://example.com/mcp",
+            "/mount",
+            "--request-timeout",
+            "1",
+            "--request-timeout",
+            "2",
+        ];
+        let error = parse_mount(&args.map(OsString::from)).err().unwrap();
+        assert!(error.to_string().contains("duplicate --request-timeout"));
+    }
+
+    #[test]
+    fn legacy_mount_rejects_missing_stdio_program() {
+        for args in [&["stdio://", "/mount"][..], &["stdio://", "/mount", "--"]] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let error = parse_mount(&args).err().unwrap();
+            assert_eq!(error.to_string(), "stdio:// requires -- PROGRAM [ARGS...]");
+        }
+    }
+
+    #[test]
+    fn legacy_mount_rejects_program_for_http() {
+        let args = ["https://example.com/mcp", "/mount", "--", "fixture"].map(OsString::from);
+        let error = parse_mount(&args).err().unwrap();
+        assert_eq!(error.to_string(), "-- is only valid for stdio://");
     }
 
     #[test]

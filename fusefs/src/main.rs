@@ -5,12 +5,12 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use fuser::MountOption;
-use mcpfs_vfs::{Vfs, parse_mount};
+use mcpfs_vfs::{ScriptPaths, Vfs, parse_mount};
 use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--request-timeout SECONDS] [-- PROGRAM ARG...]
+mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
 In a named mount, --command consumes arguments up to the next --server.";
 
@@ -21,8 +21,8 @@ fn mount(args: &[OsString]) -> Result<bool> {
         "mountpoint must be an existing directory"
     );
     let rt = Runtime::new()?;
-    let helper = std::env::current_exe()?;
-    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &helper, None))?;
+    let scripts = ScriptPaths::local(std::env::current_exe()?);
+    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &scripts, None))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
     let mounted = fuser::mount2(
         fs,
@@ -45,11 +45,13 @@ fn mount(args: &[OsString]) -> Result<bool> {
 fn run() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        [op, rest @ ..] if op == "mount" => mount(rest),
-        [flag] if flag == "--help" || flag == "-h" => {
+        [flag] | [_, flag]
+            if (flag == "--help" || flag == "-h") && (args.len() == 1 || args[0] == "mount") =>
+        {
             println!("{USAGE}");
             Ok(true)
         }
+        [op, rest @ ..] if op == "mount" => mount(rest),
         _ => mcpfs::run_helper(&args),
     }
 }

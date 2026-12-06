@@ -61,7 +61,9 @@ CAPS = {
     "tools": {},
     "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": True}},
 }
-if "--tools-only" in sys.argv:
+if "--empty-skills-extension" in sys.argv:
+    CAPS["extensions"] = {"io.modelcontextprotocol/skills": {}}
+elif "--tools-only" in sys.argv:
     CAPS = {"tools": {}}
 elif "--resources-only" in sys.argv:
     CAPS = {"resources": {}}
@@ -142,7 +144,7 @@ def dispatch(method, params):
                 **CACHE,
                 **EXTENSION_META,
                 "skills": [skill(SKILL, [SKILL, "skill://org/demo/ref/a.txt"])],
-                "nextCursor": "s2",
+                "nextCursor": 2 if "--invalid-skills-cursor" in sys.argv else "s2",
             }
         assert params["cursor"] == "s2"
         dynamic = {
@@ -252,6 +254,8 @@ def dispatch(method, params):
         if name == "rpc_error":
             raise KeyError("tool rpc error")
         arguments = params["arguments"]
+        if name == "sleep":
+            time.sleep(arguments["seconds"])
         if name == "result_format":
             return {"resultType": "complete", **RESULTS[arguments["value"]]}
         text = f"{FIXTURE_NAME}:{name}" if FIXTURE_NAME else name

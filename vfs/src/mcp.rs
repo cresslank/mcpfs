@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +30,7 @@ use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
+use crate::tool::ScriptPaths;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file, component, uri_path,
@@ -40,7 +40,7 @@ use crate::{ToolOutput, ToolStatus};
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
@@ -388,7 +388,8 @@ async fn list(
         );
         let next = match page.get_mut("nextCursor").map(Value::take) {
             Some(Value::String(cursor)) => Some(cursor),
-            _ => None,
+            None | Some(Value::Null) => None,
+            Some(_) => bail!("{method} returned a non-string nextCursor"),
         };
         budget
             .charge_page(&batch, next.as_ref())
@@ -668,7 +669,7 @@ async fn read_skill_tree(
 pub(crate) async fn catalog(
     client: &Client,
     extra: &[String],
-    helper: &Path,
+    scripts: &ScriptPaths,
     mut paths: Paths,
 ) -> Result<Tree> {
     let caps = &client
@@ -697,11 +698,11 @@ pub(crate) async fn catalog(
         add_resource(&mut paths, uri, Entry::resource(uri, &desc))?;
     }
     let directory_read =
-        skill_settings.and_then(|settings| settings["directoryRead"].as_bool()) == Some(true);
+        skill_settings.and_then(|settings| settings.get("directoryRead")?.as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
-        let entry = paths.tool_entry(name, &desc, helper)?;
+        let entry = paths.tool_entry(name, &desc, scripts)?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
     }
     Tree::build(paths)
@@ -721,16 +722,14 @@ async fn request(
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
-pub(crate) async fn read(client: &Client, resource: &Resource) -> Result<Data> {
+pub(crate) async fn read(client: &Client, resource: &Resource, deadline: Duration) -> Result<Data> {
     let fetched = FetchTime::now();
     // The mount owns the TTL and invalidation. Refilling from the SDK's separate
     // response cache would restart a TTL on bytes fetched before a write.
     let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
-    let ServerResult::ReadResourceResult(result) =
-        request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let ServerResult::ReadResourceResult(result) = request(client, message, deadline).await? else {
         bail!("expected a resources/read result")
     };
     let resource = resource.clone();
@@ -796,11 +795,11 @@ pub(crate) async fn call(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
+    deadline: Duration,
 ) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
     tokio::task::spawn_blocking(move || {
@@ -870,6 +869,26 @@ mod tests {
         service.cancel().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn skills_discovery_rejects_a_non_string_continuation() {
+        let command = server_command("--invalid-skills-cursor");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let error = list(
+            service.peer(),
+            "skills/list",
+            "skills",
+            None,
+            &CatalogBudget::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "skills/list returned a non-string nextCursor"
+        );
+        service.cancel().await.unwrap();
+    }
+
     async fn http_fixture(args: &[&str]) -> (Child, Lines<BufReader<ChildStdout>>, String) {
         let command = server_command("--http");
         let mut server = Command::new(&command[0])
@@ -896,15 +915,61 @@ mod tests {
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
             let service = connect(&uri, &[], None, &[]).await.unwrap();
-            let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
+            let tree = catalog(
+                service.peer(),
+                &[],
+                &ScriptPaths::guest("mcpfs".into()),
+                Paths::default(),
+            )
+            .await
+            .unwrap();
+            assert!(tree.node(ROOT).unwrap().child("tools").is_some());
+            let result = call(service.peer(), "do_stuff", Map::new(), REQUEST_TIMEOUT)
                 .await
                 .unwrap();
-            assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
             assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn catalog_accepts_skills_extension_without_settings() {
+        // The skills extension allows an empty settings object; directoryRead defaults to false.
+        let command = server_command("--empty-skills-extension");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let tree = catalog(
+            service.peer(),
+            &[],
+            &ScriptPaths::guest("mcpfs".into()),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        assert!(tree.node(ROOT).unwrap().child("skills").is_some());
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_calls_use_the_supplied_deadline() {
+        let service = connect("stdio://", &server_command("--modern"), None, &[])
+            .await
+            .unwrap();
+        let sleep =
+            |seconds: Duration| Map::from_iter([("seconds".into(), seconds.as_secs_f64().into())]);
+        let short = Duration::from_millis(200);
+        let Err(error) = call(service.peer(), "sleep", sleep(short * 2), short).await else {
+            panic!("expected the tool call to time out");
+        };
+        assert!(
+            matches!(error.downcast_ref::<ServiceError>(), Some(ServiceError::Timeout { timeout }) if *timeout == short)
+        );
+        let slow = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let result = call(service.peer(), "sleep", sleep(slow), slow * 2)
+            .await
+            .unwrap();
+        assert_eq!(result.status, ToolStatus::Json);
+        service.cancel().await.unwrap();
     }
 
     #[tokio::test]
@@ -929,9 +994,14 @@ mod tests {
 
     async fn check_extension_discovery(service: Session) {
         let client = service.peer();
-        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default())
-            .await
-            .unwrap();
+        let tree = catalog(
+            client,
+            &[],
+            &ScriptPaths::guest("mcpfs".into()),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
         let skill_file = |parts: &[&str]| {
             parts.iter().fold(tree.node(ROOT).unwrap(), |node, part| {
                 tree.node(node.child(part).unwrap()).unwrap()
@@ -981,7 +1051,10 @@ mod tests {
                 .unwrap();
             let client = service.peer();
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new()), stalled);
+            let (result, marker) = tokio::join!(
+                call(client, "do_stuff", Map::new(), REQUEST_TIMEOUT),
+                stalled
+            );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
@@ -991,7 +1064,9 @@ mod tests {
             );
 
             // The fixture is still holding the first POST before its headers.
-            let result = call(client, "lookup", Map::new()).await.unwrap();
+            let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT)
+                .await
+                .unwrap();
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
@@ -1052,9 +1127,14 @@ mod tests {
                 let service = connect("stdio://", &server_command(mode), None, &[])
                     .await
                     .unwrap();
-                let tree = catalog(service.peer(), &extra, Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &extra,
+                    &ScriptPaths::guest("mcpfs".into()),
+                    Paths::default(),
+                )
+                .await
+                .unwrap();
                 let root = tree.node(ROOT).unwrap();
                 assert_eq!(
                     root.children
@@ -1103,7 +1183,7 @@ mod tests {
                     panic!("expected a skill file");
                 };
                 assert!(
-                    read(client, resource)
+                    read(client, resource, REQUEST_TIMEOUT)
                         .await
                         .unwrap_err()
                         .to_string()
@@ -1195,9 +1275,14 @@ mod tests {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
                 let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
-                let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &[],
+                    &ScriptPaths::guest("mcpfs".into()),
+                    Paths::default(),
+                )
+                .await
+                .unwrap();
                 let mut node = tree.node(ROOT).unwrap();
                 for part in ["skills", "org", "demo", "SKILL.md"] {
                     node = tree.node(node.child(part).unwrap()).unwrap();
@@ -1205,7 +1290,7 @@ mod tests {
                 let Kind::Resource(resource) = &node.entry.kind else {
                     panic!("expected a skill file")
                 };
-                let data = read(service.peer(), resource).await;
+                let data = read(service.peer(), resource, REQUEST_TIMEOUT).await;
                 if mode == "--corrupt" {
                     assert!(data.err().unwrap().to_string().contains("digest mismatch"));
                 } else {

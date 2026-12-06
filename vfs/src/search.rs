@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::catalog_budget::CatalogBudget;
+use crate::tool::ScriptPaths;
 use crate::tree::{DESCRIPTION, Entry, FRONTMATTER, NAME, NAMESPACES, ROOT, Tree, URI};
 
 const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--] QUERY\n\
@@ -31,13 +32,17 @@ fn write_row(
     let mut description = attr(entry, DESCRIPTION);
     let mut displayed = path.rsplit('/').next().unwrap_or(path);
     let frontmatter;
+    let mut resource_uri = None;
     match namespace {
         "tools" if name.is_none() => return Ok(()),
         "resources" => {
             let Some(uri) = uri else {
                 return Ok(());
             };
-            name = name.or(Some(uri));
+            if name == Some(uri) {
+                name = None;
+            }
+            resource_uri = Some(uri);
         }
         "skills" => {
             let Some(skill_root) = uri.and_then(|uri| uri.strip_suffix("/SKILL.md")) else {
@@ -59,7 +64,8 @@ fn write_row(
         }
         _ => {}
     }
-    let extra = [name.filter(|name| *name != displayed), description];
+    let extra =
+        [name, resource_uri, description].map(|text| text.filter(|text| *text != displayed));
     // Bound the temporary lowercase strings as well as the serialized index.
     let source_bytes = displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>();
     ensure!(
@@ -78,14 +84,15 @@ fn write_row(
 }
 
 /// Generate one executable with a catalog snapshot in shell comments after exec.
-pub(crate) fn script(executable: &Path, tree: &Tree, budget: &CatalogBudget) -> Result<Vec<u8>> {
-    crate::tool::quoted_len(
-        executable.as_os_str().as_encoded_bytes(),
-        budget.remaining(),
-    )
-    .context("catalog exceeds mount byte limit")?;
-    let mut header = b"#!/bin/bash\n# Search mounted MCP names and descriptions. Run with --help for usage.\nexec ".to_vec();
-    crate::tool::shell_word(&mut header, executable.as_os_str().as_encoded_bytes());
+pub(crate) fn script(paths: &ScriptPaths, tree: &Tree, budget: &CatalogBudget) -> Result<Vec<u8>> {
+    let helper = paths.helper.as_os_str().as_encoded_bytes();
+    crate::tool::quoted_len(helper, budget.remaining())
+        .context("catalog exceeds mount byte limit")?;
+    let mut header = paths.shebang();
+    header.extend_from_slice(
+        b"# Search mounted MCP names and descriptions. Run with --help for usage.\nexec ",
+    );
+    crate::tool::shell_word(&mut header, helper);
     header.extend_from_slice(b" search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
     budget.write_bytes(|out| {
         out.write_all(&header)?;
@@ -114,6 +121,15 @@ pub(crate) fn script(executable: &Path, tree: &Tree, budget: &CatalogBudget) -> 
         }
         Ok(())
     })
+}
+
+// A consumer such as head may stop reading before search has printed every match.
+fn stdout_open(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
@@ -166,12 +182,47 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
                 .zip(scopes)
                 .any(|(name, enabled)| *name == namespace && enabled)
                 && searchable.contains(&query)
+                && !stdout_open(writeln!(out, "{path}"))?
             {
-                writeln!(out, "{path}")?;
+                return Ok(true);
             }
         }
         line.clear();
     }
-    out.flush()?;
+    stdout_open(out.flush())?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Paths, add_resource};
+    use serde_json::json;
+
+    #[test]
+    fn named_resource_keeps_its_uri_searchable_after_prefix_relocation() {
+        let uri = "notes://team/weekly-plan";
+        let child = "notes://team/weekly-plan/draft";
+        let mut paths = Paths::for_mount(1, false).unwrap().pop().unwrap();
+        add_resource(
+            &mut paths,
+            uri,
+            Entry::resource(uri, &json!({"name": "Meeting Agenda"})),
+        )
+        .unwrap();
+        add_resource(&mut paths, child, Entry::resource(child, &Value::Null)).unwrap();
+        let tree = Tree::build(paths).unwrap();
+        let scripts = ScriptPaths::guest("mcpfs".into());
+        let index = script(&scripts, &tree, &CatalogBudget::default()).unwrap();
+        let row = std::str::from_utf8(&index)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix('#'))
+            .filter(|line| line.starts_with('['))
+            .map(|line| serde_json::from_str::<(String, String)>(line).unwrap())
+            .find(|(path, _)| path == "resources/notes/team/weekly-plan/~value")
+            .expect("relocated resource is indexed");
+        assert!(row.1.contains(uri));
+        assert!(row.1.contains("meeting agenda"));
+    }
 }

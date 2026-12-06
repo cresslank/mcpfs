@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use crate::tree::component;
@@ -73,7 +74,8 @@ fn infer_direct(
         _ => {
             if let Some(pointer) = schema["$ref"].as_str().and_then(|s| s.strip_prefix('#')) {
                 work.charge(pointer.len())?;
-                return infer(root.pointer(pointer)?, root, budget, work);
+                let pointer = percent_decode_str(pointer).decode_utf8().ok()?;
+                return infer(root.pointer(&pointer)?, root, budget, work);
             }
             if let Some(choices) = schema["oneOf"]
                 .as_array()
@@ -284,7 +286,9 @@ pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
                     value.as_object().is_some_and(|p| p.is_empty())
                 }
                 "required" => value.as_array().is_some_and(Vec::is_empty),
-                "additionalProperties" => value.is_boolean(),
+                "additionalProperties" => value.is_boolean() || value.is_object(),
+                "minProperties" => value.as_u64() == Some(0),
+                "maxProperties" => value.as_u64().is_some(),
                 _ => false,
             })
         })
@@ -470,7 +474,8 @@ fn render(
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if default_empty {
         writeln!(out, "  {command} [--pretty]")?;
-    } else if has_named_options {
+    }
+    if has_named_options {
         writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
     }
     write!(
